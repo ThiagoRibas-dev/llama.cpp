@@ -1,0 +1,164 @@
+# Trimmed release build for this fork: only the linux (debian-based ubuntu) CUDA 12
+# binaries and the matching CUDA 12 runtime libraries, like the parent repo's releases.
+#
+# Mirrors the ubuntu-cuda (12.8, x64) job of the parent .github/workflows/release.yml:
+#   - container nvidia/cuda:12.8.2-devel-ubuntu24.04
+#   - same CMake flags (backend DL, all CPU variants, RPC, tools+server, $ORIGIN rpath)
+#   - same artifact layout: llama-<tag>-bin-ubuntu-cuda-12.8-x64.tar.gz and the
+#     cudart-llama-<tag>-bin-ubuntu-cuda-12.8-x64.tar.gz runtime libs (extract next
+#     to the binaries)
+#
+# Triggers:
+#   - push a tag starting with 'b' (llama.cpp convention, e.g. b4200) -> builds AND
+#     creates/updates a GitHub release with both tarballs
+#   - workflow_dispatch -> builds the selected branch; fill in "tag_name" to also
+#     create a release, leave empty to get the artifacts from the run page only
+#
+# NOTE: GitHub picks this workflow up from the default branch, so this file must
+# exist on master (tag builds read it from the tagged commit, dispatch builds from
+# the default branch head).
+
+name: Release CUDA 12
+
+on:
+  push:
+    tags:
+      - 'b*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (empty = artifacts only, no release)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  ubuntu-cuda12:
+    name: ubuntu-cuda (12.8, x64)
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+
+    steps:
+      # the container has no git; install it before checkout so that a real git repository is created
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git
+
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      # checkout runs as the host user; in-container steps run as root, so git
+      # refuses to touch a repo it does not own. Mark the workspace as safe.
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # build number like the parent's bNNNN, used for the UI version string
+      - name: Build number
+        id: version
+        run: |
+          n=$(git rev-list --count HEAD)
+          echo "build=${n}" >> "$GITHUB_OUTPUT"
+          echo "tag=$(git describe --tags --abbrev=0 2>/dev/null || echo b${n})" >> "$GITHUB_OUTPUT"
+
+      # embed the chat web UI like the parent releases do (ui-build.yml equivalent)
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Build UI
+        run: |
+          npm ci
+          LLAMA_BUILD_NUMBER=${{ steps.version.outputs.build }} npm run build
+        working-directory: ui/apps/chat
+
+      - name: Dependencies
+        id: depends
+        # container jobs default to sh (dash); need bash
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev jq python3-venv
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: release-ubuntu-cuda-12.8-x64
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Build
+        id: cmake_build
+        # no CMAKE_CUDA_ARCHITECTURES: use the broad default arch set from
+        # ggml/src/ggml-cuda/CMakeLists.txt so the release binary covers many GPUs
+        # CTK 12.8 needs the CCCL pin (CTK >= 13.5 bundles CCCL >= 3.5 and drops it)
+        run: |
+          cmake -B build \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            ${{ env.CMAKE_ARGS }} -DGGML_CUDA_CCCL_VERSION=v3.4.3
+          cmake --build build --config Release -j $(nproc)
+        env:
+          CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
+
+      - name: Pack binaries
+        id: pack_artifacts
+        shell: bash
+        run: |
+          TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || (inputs.tag_name != '' && inputs.tag_name || format('b{0}-cuda12-ci-{1}', steps.version.outputs.build, github.sha) ) }}"
+          TAG="${TAG:0:40}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          cp LICENSE ./build/bin/
+          tar -czvf llama-${TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz --transform "s,^\\.,llama-${TAG}," -C ./build/bin .
+
+      # ship the CUDA runtime libraries the backend links against, mirroring the
+      # parent's ubuntu-cuda job - extract next to the binaries ($ORIGIN rpath)
+      - name: Pack CUDA runtime
+        id: pack_cuda_runtime
+        shell: bash
+        run: |
+          TAG="${{ steps.pack_artifacts.outputs.tag }}"
+          mkdir -p ./cudart
+          # cp -L dereferences the SONAME symlinks into plain files, so the
+          # tarball holds exactly 3 files with no versioned duplicates
+          cp -L /usr/local/cuda/lib64/libcudart.so.12 ./cudart/
+          cp -L /usr/local/cuda/lib64/libcublas.so.12 ./cudart/
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 ./cudart/
+          tar -czvf cudart-llama-${TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz --transform "s,^\\.,cudart-llama-${TAG}," -C ./cudart .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-cuda-12.8-x64
+          path: |
+            llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
+            cudart-llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
+          archive: false
+
+      - name: Release
+        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.tag_name != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag_name }}
+          name: llama ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag_name }}
+          files: |
+            llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
+            cudart-llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
+          fail_on_unmatched_files: true
+          make_latest: true
+
+      - name: ccache-clear
+        uses: ./.github/actions/ccache-clear
+        with:
+          key: release-ubuntu-cuda-12.8-x64
