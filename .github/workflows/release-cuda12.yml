@@ -201,13 +201,19 @@ jobs:
           cp -L /usr/local/cuda/lib64/libcublasLt.so.12 ./cudart/
           tar -czvf "cudart-llama-${TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz" --transform "s,^\\.,cudart-llama-${TAG}," -C ./cudart .
 
-      - name: Upload artifacts
+      # archive: false uploads the file as-is, and v7 allows only one file per artifact
+      - name: Upload binaries
         uses: actions/upload-artifact@v7
         with:
           name: llama-cuda-12.8-x64
-          path: |
-            llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
-            cudart-llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
+          path: llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
+          archive: false
+
+      - name: Upload CUDA runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-cuda-12.8-cudart-x64
+          path: cudart-llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
           archive: false
 
       - name: Release
