@@ -1,0 +1,122 @@
+# Periodically merge upstream (ggml-org/llama.cpp) master into this fork,
+# keeping the fork current with the original repo. Runs from the default
+# branch only (GitHub schedules workflows from there); a run that changes
+# nothing is a no-op.
+#
+# Strategy per branch:
+#   master     - merge (GitHub's own "Sync fork" button does the same); the
+#                fork's custom commits (the CI workflows) only add files under
+#                .github/workflows/, so conflicts with upstream are not expected
+#   llama-loop - merge best-effort: when an upstream change conflicts with the
+#                loop patch, the merge is aborted and the job fails visibly
+#                instead of pushing a broken state; fix it with a manual rebase
+#
+# Alternative one-off syncs: the "Sync fork" button on the repo page, or
+#   gh repo sync ThiagoRibas-dev/llama.cpp -b master
+#
+# Optional: also mirror upstream release tags into the fork (each b* tag then
+# triggers the release-cuda12 workflow, i.e. an automatic fork release for
+# every upstream release) - uncomment the "Sync tags" step in the master job.
+
+name: Sync with upstream
+
+on:
+  schedule:
+    - cron: '17 3 * * *' # daily at 03:17 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/ggml-org/llama.cpp
+
+jobs:
+  master:
+    name: merge upstream into master
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v6
+        with:
+          ref: master
+          fetch-depth: 0 # full history, the merge needs the common ancestor
+
+      - name: Configure git
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "$UPSTREAM"
+          git fetch upstream master --no-tags
+
+      - name: Merge upstream master
+        id: merge
+        run: |
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "master is already up to date with upstream"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit -m "Merge upstream master (sync bot)" upstream/master; then
+            git merge --abort || true
+            echo "::error::upstream merge conflicted on master - sync manually with git merge upstream/master"
+            exit 1
+          fi
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push
+        if: steps.merge.outputs.updated == 'true'
+        run: git push origin master
+
+      # To also mirror upstream release tags (each b* tag then triggers the
+      # release-cuda12 workflow -> an automatic fork release per upstream
+      # release), uncomment. Note this can be heavy: a CUDA release build runs
+      # for every upstream tag.
+      # - name: Sync tags
+      #   if: steps.merge.outputs.updated == 'true'
+      #   run: |
+      #     git fetch upstream --tags
+      #     git push origin --tags
+
+  llama-loop:
+    name: merge upstream into llama-loop
+    continue-on-error: true # keep master syncing even when the loop patch conflicts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout llama-loop
+        uses: actions/checkout@v6
+        with:
+          ref: llama-loop
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "$UPSTREAM"
+          git fetch upstream master --no-tags
+
+      - name: Merge upstream master
+        id: merge
+        run: |
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "llama-loop is already up to date with upstream"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit -m "Merge upstream master into llama-loop (sync bot)" upstream/master; then
+            git merge --abort || true
+            echo "::error::upstream merge conflicted with the loop patch - rebase llama-loop manually onto upstream/master"
+            exit 1
+          fi
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push
+        if: steps.merge.outputs.updated == 'true'
+        run: git push origin llama-loop
