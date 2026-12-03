@@ -8,6 +8,24 @@
 #     cudart-llama-<tag>-bin-ubuntu-cuda-12.8-x64.tar.gz runtime libs (extract next
 #     to the binaries)
 #
+# Speed knobs (in order of impact; the default build compiles ggml-cuda.cu for 9
+# architectures on a 4-core runner, which is what makes it slow):
+#   1. cuda_architectures - narrow the fatbin set to your GPU(s). "89" = RTX 40xx,
+#      "86" = RTX 30xx, "80" = A100, "75" = RTX 20xx, "120" = Blackwell. One arch
+#      is ~9x less CUDA compile work than the broad default. For release-grade
+#      universal binaries leave it empty.
+#      A repo VARIABLE named CUDA_ARCHITECTURES (Settings -> Secrets and
+#      variables -> Actions -> Variables) applies to tag builds too, so you can
+#      narrow every future release without editing this file.
+#   2. fast mode (dispatch input) - skip the web UI build and the per-CPU-variant
+#      backends (GGML_CPU_ALL_VARIANTS=OFF) for quick iteration builds.
+#   3. ccache - warm runs reuse the compiled objects; the cache is sized to hold
+#      the CUDA fatbins (5G) and keyed by the arch set.
+#   4. concurrency - superseded runs are cancelled.
+#   Beyond this file: GitHub paid larger runners (8/16/32 cores, repo settings)
+#   or a self-hosted runner on your own machine (runs-on: [self-hosted]) give
+#   real multi-core; the hosted default is 4 cores.
+#
 # Triggers:
 #   - push a tag starting with 'b' (llama.cpp convention, e.g. b4200) -> builds AND
 #     creates/updates a GitHub release with both tarballs
@@ -30,9 +48,21 @@ on:
         description: 'Release tag name (empty = artifacts only, no release)'
         required: false
         default: ''
+      cuda_architectures:
+        description: 'CMAKE_CUDA_ARCHITECTURES (empty = broad default set like upstream releases; e.g. "89" = RTX 40xx, "86" = RTX 30xx, "80;89" for several)'
+        required: false
+        default: ''
+      fast:
+        description: 'Fast mode: skip the web UI and build a single CPU variant'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-cuda12-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ubuntu-cuda12:
@@ -41,11 +71,13 @@ jobs:
     container: nvidia/cuda:12.8.2-devel-ubuntu24.04
 
     steps:
-      # the container has no git; install it before checkout so that a real git repository is created
-      - name: Install git
+      # the container has no git; one apt pass installs everything (the container
+      # jobs default to sh/dash, so keep shell: bash)
+      - name: Dependencies
+        shell: bash
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libssl-dev jq python3-venv
 
       - name: Clone
         id: checkout
@@ -64,41 +96,58 @@ jobs:
         run: |
           n=$(git rev-list --count HEAD)
           echo "build=${n}" >> "$GITHUB_OUTPUT"
-          echo "tag=$(git describe --tags --abbrev=0 2>/dev/null || echo b${n})" >> "$GITHUB_OUTPUT"
+
+      # resolve the CUDA arch set: dispatch input > repo variable > broad default
+      - name: Resolve arch set
+        id: archs
+        shell: bash
+        run: |
+          archs="${{ inputs.cuda_architectures }}"
+          if [ -z "$archs" ]; then archs="${{ vars.CUDA_ARCHITECTURES }}"; fi
+          if [ -z "$archs" ]; then
+            archs="(default: 50v 61v 70v 75v 80v 86 89 90v 120a)"
+            extra=""
+          else
+            extra="-DCMAKE_CUDA_ARCHITECTURES=$archs"
+          fi
+          echo "archs=$archs" >> "$GITHUB_OUTPUT"
+          echo "extra=$extra" >> "$GITHUB_OUTPUT"
+          echo "CUDA arch set: $archs"
 
       # embed the chat web UI like the parent releases do (ui-build.yml equivalent)
       - name: Setup Node.js
+        if: ${{ inputs.fast != true }}
         uses: actions/setup-node@v6
         with:
           node-version: "24"
 
       - name: Build UI
+        if: ${{ inputs.fast != true }}
         run: |
           npm ci
           LLAMA_BUILD_NUMBER=${{ steps.version.outputs.build }} npm run build
         working-directory: ui/apps/chat
 
-      - name: Dependencies
-        id: depends
-        # container jobs default to sh (dash); need bash
-        shell: bash
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev jq python3-venv
-
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
         with:
-          key: release-ubuntu-cuda-12.8-x64
+          key: release-ubuntu-cuda-12.8-x64-${{ steps.archs.outputs.archs }}-${{ inputs.fast }}
           evict-old-files: 1d
-          max-size: "1G"
+          max-size: "5G"
 
       - name: Build
         id: cmake_build
-        # no CMAKE_CUDA_ARCHITECTURES: use the broad default arch set from
-        # ggml/src/ggml-cuda/CMakeLists.txt so the release binary covers many GPUs
-        # CTK 12.8 needs the CCCL pin (CTK >= 13.5 bundles CCCL >= 3.5 and drops it)
+        # no CMAKE_CUDA_ARCHITECTURES by default: use the broad default arch set
+        # from ggml/src/ggml-cuda/CMakeLists.txt so the release binary covers many
+        # GPUs; narrow it with the cuda_architectures input / repo variable.
+        # CTK 12.8 needs the CCCL pin (CTK >= 13.5 bundles CCCL >= 3.5, drops it)
+        shell: bash
         run: |
+          extra="${{ steps.archs.outputs.extra }}"
+          if [ "${{ inputs.fast }}" = "true" ]; then
+            # one CPU backend instead of a library per microarch
+            extra="$extra -DGGML_CPU_ALL_VARIANTS=OFF -DLLAMA_BUILD_UI=OFF"
+          fi
           cmake -B build \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
@@ -107,7 +156,8 @@ jobs:
             -DGGML_CPU_ALL_VARIANTS=ON \
             -DGGML_CUDA=ON \
             -DGGML_CUDA_NCCL=OFF \
-            ${{ env.CMAKE_ARGS }} -DGGML_CUDA_CCCL_VERSION=v3.4.3
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            ${{ env.CMAKE_ARGS }} $extra
           cmake --build build --config Release -j $(nproc)
         env:
           CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
@@ -161,4 +211,4 @@ jobs:
       - name: ccache-clear
         uses: ./.github/actions/ccache-clear
         with:
-          key: release-ubuntu-cuda-12.8-x64
+          key: release-ubuntu-cuda-12.8-x64-${{ steps.archs.outputs.archs }}-${{ inputs.fast }}
