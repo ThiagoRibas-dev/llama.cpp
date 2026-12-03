@@ -230,5 +230,7 @@ jobs:
 
       - name: ccache-clear
         uses: ./.github/actions/ccache-clear
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
           key: release-ubuntu-cuda-12.8-x64-${{ steps.archs.outputs.archs }}-${{ inputs.fast }}
