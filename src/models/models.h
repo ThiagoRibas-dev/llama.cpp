@@ -221,9 +221,7 @@ struct llama_model_llama_loop : public llama_model_llama {
 
     int n_layer_phys() const override { return n_phys; }
 
-    uint32_t graph_nodes_per_tensor() const override { return 32; }
-
-    int layer_phys(int il) const {
+    int layer_phys(int il) const override {
         return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
     }
 
