@@ -115,6 +115,21 @@ jobs:
           echo "extra=-DCMAKE_CUDA_ARCHITECTURES=$archs" >> "$GITHUB_OUTPUT"
           echo "CUDA arch set: $archs"
 
+      # the tag lands in a git ref (dispatch tag_name), tar args and file names, so keep it to
+      # the characters git allows in a ref: whitespace runs become '-', everything outside
+      # [A-Za-z0-9._-] is dropped, leading/trailing separators are trimmed
+      - name: Resolve release tag
+        id: reltag
+        shell: bash
+        run: |
+          tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || (inputs.tag_name != '' && inputs.tag_name || format('b{0}-cuda12-ci-{1}', steps.version.outputs.build, github.sha) ) }}"
+          tag=$(printf '%s' "$tag" | sed -e 's/[[:space:]]\+/-/g' -e 's/[^A-Za-z0-9._-]//g' -e 's/^[.-]\+//' -e 's/[.-]\+$//')
+          if [ -z "$tag" ]; then
+            tag="cuda12-ci-${GITHUB_RUN_ID}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${tag}"
+
       # embed the chat web UI like the parent releases do (ui-build.yml equivalent)
       - name: Setup Node.js
         if: ${{ inputs.fast != true }}
@@ -167,11 +182,9 @@ jobs:
         id: pack_artifacts
         shell: bash
         run: |
-          TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || (inputs.tag_name != '' && inputs.tag_name || format('b{0}-cuda12-ci-{1}', steps.version.outputs.build, github.sha) ) }}"
-          TAG="${TAG:0:40}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          TAG="${{ steps.reltag.outputs.tag }}"
           cp LICENSE ./build/bin/
-          tar -czvf llama-${TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz --transform "s,^\\.,llama-${TAG}," -C ./build/bin .
+          tar -czvf "llama-${TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz" --transform "s,^\\.,llama-${TAG}," -C ./build/bin .
 
       # ship the CUDA runtime libraries the backend links against, mirroring the
       # parent's ubuntu-cuda job - extract next to the binaries ($ORIGIN rpath)
@@ -179,14 +192,14 @@ jobs:
         id: pack_cuda_runtime
         shell: bash
         run: |
-          TAG="${{ steps.pack_artifacts.outputs.tag }}"
+          TAG="${{ steps.reltag.outputs.tag }}"
           mkdir -p ./cudart
           # cp -L dereferences the SONAME symlinks into plain files, so the
           # tarball holds exactly 3 files with no versioned duplicates
           cp -L /usr/local/cuda/lib64/libcudart.so.12 ./cudart/
           cp -L /usr/local/cuda/lib64/libcublas.so.12 ./cudart/
           cp -L /usr/local/cuda/lib64/libcublasLt.so.12 ./cudart/
-          tar -czvf cudart-llama-${TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz --transform "s,^\\.,cudart-llama-${TAG}," -C ./cudart .
+          tar -czvf "cudart-llama-${TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz" --transform "s,^\\.,cudart-llama-${TAG}," -C ./cudart .
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -201,8 +214,8 @@ jobs:
         if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.tag_name != '' }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag_name }}
-          name: llama ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag_name }} (CUDA 12.8, Tesla T4)
+          tag_name: ${{ steps.reltag.outputs.tag }}
+          name: llama ${{ steps.reltag.outputs.tag }} (CUDA 12.8, Tesla T4)
           files: |
             llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
             cudart-llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
