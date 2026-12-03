@@ -2722,7 +2722,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--loop-kv-decay"}, "F",
-        "experimental, looped models: EMA weight of the previous-pass KV for --loop-kv-merge ema (default: 0.5)",
+        "EMA weight of the previous-pass KV for --loop-kv-merge ema (default: 0.5)",
         [](common_params & params, const std::string & value) {
             params.loop_kv_decay = std::stof(value);
             if (params.loop_kv_decay < 0.0f || params.loop_kv_decay > 1.0f) {
@@ -2732,7 +2732,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--loop-kv-renorm"}, "on|off",
-        "experimental, looped models: rescale merged KV rows to the norm of the new rows (default: off)",
+        "rescale merged KV rows to the norm of the new rows (default: off)",
         [](common_params & params, const std::string & value) {
             /**/ if (value == "on")  { params.loop_kv_renorm = true;  }
             else if (value == "off") { params.loop_kv_renorm = false; }

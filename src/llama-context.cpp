@@ -294,14 +294,14 @@ llama_context::llama_context(
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
-    if (model.arch == LLM_ARCH_LLAMA_LOOP && model.hparams.loop_kv_merge != LLAMA_LOOP_KV_MERGE_NONE) {
+    if (model.hparams.loop_kv_merge != LLAMA_LOOP_KV_MERGE_NONE) {
         if (model.hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
             throw std::runtime_error("llama_loop: the KV merge requires dense attention (no sliding window)");
         }
         if (!cparams.flash_attn) {
             throw std::runtime_error("llama_loop: the KV merge requires flash attention (the V cache must not be transposed)");
         }
-        LLAMA_LOG_INFO("%s: llama_loop KV merge enabled, flash attention is required\n", __func__);
+        LLAMA_LOG_INFO("%s: llama_loop KV merge enabled\n", __func__);
     }
 
     // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
