@@ -10,13 +10,15 @@
 #
 # Speed knobs (in order of impact; the default build compiles ggml-cuda.cu for 9
 # architectures on a 4-core runner, which is what makes it slow):
-#   1. cuda_architectures - narrow the fatbin set to your GPU(s). "89" = RTX 40xx,
-#      "86" = RTX 30xx, "80" = A100, "75" = RTX 20xx, "120" = Blackwell. One arch
-#      is ~9x less CUDA compile work than the broad default. For release-grade
-#      universal binaries leave it empty.
+#   1. cuda_architectures - the fatbin set. The default target is 75 (Tesla T4 /
+#      Turing, compute capability 7.5): one arch instead of the broad default's 9,
+#      which is ~9x less CUDA compile work, and native SASS instead of the PTX
+#      JIT the upstream binaries use on the T4. Do NOT bump the container to a
+#      CUDA 13 image: CUDA 13 dropped Turing, so arch 75 would stop building.
+#      Other examples: "89" = RTX 40xx, "86" = RTX 30xx, "80" = A100.
 #      A repo VARIABLE named CUDA_ARCHITECTURES (Settings -> Secrets and
-#      variables -> Actions -> Variables) applies to tag builds too, so you can
-#      narrow every future release without editing this file.
+#      variables -> Actions -> Variables) overrides the default for tag builds
+#      too, and a dispatch input overrides it for one run.
 #   2. fast mode (dispatch input) - skip the web UI build and the per-CPU-variant
 #      backends (GGML_CPU_ALL_VARIANTS=OFF) for quick iteration builds.
 #   3. ccache - warm runs reuse the compiled objects; the cache is sized to hold
@@ -49,7 +51,7 @@ on:
         required: false
         default: ''
       cuda_architectures:
-        description: 'CMAKE_CUDA_ARCHITECTURES (empty = broad default set like upstream releases; e.g. "89" = RTX 40xx, "86" = RTX 30xx, "80;89" for several)'
+        description: 'CMAKE_CUDA_ARCHITECTURES (empty = 75, the Tesla T4 / Turing; e.g. "89" = RTX 40xx, "86" = RTX 30xx, "80;89" for several)'
         required: false
         default: ''
       fast:
@@ -102,16 +104,12 @@ jobs:
         id: archs
         shell: bash
         run: |
+          # dispatch input > repo variable > the fork's target: Tesla T4 (Turing, CC 7.5)
           archs="${{ inputs.cuda_architectures }}"
           if [ -z "$archs" ]; then archs="${{ vars.CUDA_ARCHITECTURES }}"; fi
-          if [ -z "$archs" ]; then
-            archs="(default: 50v 61v 70v 75v 80v 86 89 90v 120a)"
-            extra=""
-          else
-            extra="-DCMAKE_CUDA_ARCHITECTURES=$archs"
-          fi
+          if [ -z "$archs" ]; then archs="75"; fi
           echo "archs=$archs" >> "$GITHUB_OUTPUT"
-          echo "extra=$extra" >> "$GITHUB_OUTPUT"
+          echo "extra=-DCMAKE_CUDA_ARCHITECTURES=$archs" >> "$GITHUB_OUTPUT"
           echo "CUDA arch set: $archs"
 
       # embed the chat web UI like the parent releases do (ui-build.yml equivalent)
@@ -137,10 +135,10 @@ jobs:
 
       - name: Build
         id: cmake_build
-        # no CMAKE_CUDA_ARCHITECTURES by default: use the broad default arch set
-        # from ggml/src/ggml-cuda/CMakeLists.txt so the release binary covers many
-        # GPUs; narrow it with the cuda_architectures input / repo variable.
-        # CTK 12.8 needs the CCCL pin (CTK >= 13.5 bundles CCCL >= 3.5, drops it)
+        # the arch set comes from the resolve step: 75 (Tesla T4) unless overridden
+        # by the dispatch input or the CUDA_ARCHITECTURES repo variable.
+        # CTK 12.8 needs the CCCL pin (CTK >= 13.5 bundles CCCL >= 3.5, drops it);
+        # keep the container on CUDA 12 - CUDA 13 dropped Turing (arch 75).
         shell: bash
         run: |
           extra="${{ steps.archs.outputs.extra }}"
