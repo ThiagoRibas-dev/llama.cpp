@@ -1,5 +1,8 @@
-# Trimmed release build for this fork: only the linux (debian-based ubuntu) CUDA 12
-# binaries and the matching CUDA 12 runtime libraries, like the parent repo's releases.
+# Release CUDA 12 binaries for this fork, targeted at the Tesla T4 (Turing, arch 75):
+# the linux (debian-based ubuntu) binaries and the matching CUDA 12 runtime
+# libraries, like the parent repo's releases. One workflow per toolkit line /
+# compute-capability family: a future flow for e.g. CUDA 13 (post-Turing GPUs)
+# would be release-cuda13.yml with its own arch default.
 #
 # Mirrors the ubuntu-cuda (12.8, x64) job of the parent .github/workflows/release.yml:
 #   - container nvidia/cuda:12.8.2-devel-ubuntu24.04
@@ -38,7 +41,7 @@
 # exist on master (tag builds read it from the tagged commit, dispatch builds from
 # the default branch head).
 
-name: Release CUDA 12
+name: Release CUDA 12 binaries (Tesla T4 / Turing, arch 75)
 
 on:
   push:
@@ -68,7 +71,7 @@ concurrency:
 
 jobs:
   ubuntu-cuda12:
-    name: ubuntu-cuda (12.8, x64)
+    name: ubuntu-cuda (12.8, T4 arch 75, x64)
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.8.2-devel-ubuntu24.04
 
@@ -199,7 +202,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag_name }}
-          name: llama ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag_name }}
+          name: llama ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag_name }} (CUDA 12.8, Tesla T4)
           files: |
             llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
             cudart-llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz
