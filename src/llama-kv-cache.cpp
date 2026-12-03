@@ -1301,6 +1301,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -1613,6 +1619,34 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
     return v_idxs;
 }
 
+ggml_tensor * llama_kv_cache::build_input_k_idxs32(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    const uint32_t n_tokens = ubatch.n_tokens;
+
+    ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+
+    ggml_set_input(k_idxs);
+    ggml_set_name(k_idxs, "attn_inp_k_idxs32");
+
+    return k_idxs;
+}
+
+ggml_tensor * llama_kv_cache::build_input_v_idxs32(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    const uint32_t n_tokens = ubatch.n_tokens;
+
+    ggml_tensor * v_idxs;
+
+    if (!v_trans) {
+        v_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+    } else {
+        v_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens*hparams.n_embd_v_gqa_max());
+    }
+
+    ggml_set_input(v_idxs);
+    ggml_set_name(v_idxs, "attn_inp_v_idxs32");
+
+    return v_idxs;
+}
+
 std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
     std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
@@ -1673,6 +1707,57 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                     data[s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + sinfo.idxs[s][i];
                 }
+            }
+        }
+    }
+}
+
+void llama_kv_cache::set_input_k_idxs32(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    const uint32_t n_tokens = ubatch->n_tokens;
+    GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    int32_t * data = (int32_t *) dst->data;
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const int64_t offs = sinfo.strm[s]*get_size();
+
+        for (uint32_t i = 0; i < sinfo.size(); ++i) {
+            data[s*sinfo.size() + i] = int32_t(offs + sinfo.idxs[s][i]);
+        }
+    }
+}
+
+void llama_kv_cache::set_input_v_idxs32(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    const uint32_t n_tokens = ubatch->n_tokens;
+    GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    int32_t * data = (int32_t *) dst->data;
+
+    if (!v_trans) {
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const int64_t offs = sinfo.strm[s]*get_size();
+
+            for (uint32_t i = 0; i < sinfo.size(); ++i) {
+                data[s*sinfo.size() + i] = int32_t(offs + sinfo.idxs[s][i]);
+            }
+        }
+
+        return;
+    }
+
+    // transposed: per-channel stride of kv_size, like the I64 version
+    // (unreachable when the merge requires flash attention, kept for consistency)
+    const int64_t kv_size   = get_size();
+    const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa_max();
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const int64_t offs = sinfo.strm[s]*kv_size*n_embd_v_gqa;
+
+        for (uint32_t i = 0; i < sinfo.size(); ++i) {
+            for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
+                data[s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j] = int32_t(offs + j*kv_size + sinfo.idxs[s][i]);
             }
         }
     }
@@ -3215,6 +3300,14 @@ ggml_tensor * llama_kv_cache_context::get_v_scale(int32_t il) const {
     return kv->get_v_scale(il);
 }
 
+ggml_tensor * llama_kv_cache_context::get_k_storage(int32_t il) const {
+    return kv->get_k_storage(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_storage(int32_t il) const {
+    return kv->get_v_storage(il);
+}
+
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
     return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
 }
@@ -3231,6 +3324,14 @@ ggml_tensor * llama_kv_cache_context::build_input_v_idxs(ggml_context * ctx, con
     return kv->build_input_v_idxs(ctx, ubatch);
 }
 
+ggml_tensor * llama_kv_cache_context::build_input_k_idxs32(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    return kv->build_input_k_idxs32(ctx, ubatch);
+}
+
+ggml_tensor * llama_kv_cache_context::build_input_v_idxs32(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    return kv->build_input_v_idxs32(ctx, ubatch);
+}
+
 std::vector<ggml_tensor *> llama_kv_cache_context::get_k_rot() const {
     return kv->get_k_rot();
 }
@@ -3244,13 +3345,20 @@ void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
 }
 
 void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
-    kv->set_input_k_idxs(dst, ubatch, sinfos[i_cur]);
-}
+    kv->set_input_k_idxs(dst, ubatch, sinfos[i_cur]);}
 
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
+
+void llama_kv_cache_context::set_input_k_idxs32(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_k_idxs32(dst, ubatch, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_v_idxs32(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_v_idxs32(dst, ubatch, sinfos[i_cur]);
+}
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
 }

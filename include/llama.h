@@ -223,6 +223,16 @@ extern "C" {
         LLAMA_LAZY_MODE_ON   = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
     };
 
+    // experimental: how the KV of a looped model (llama_loop) is stored across loop passes.
+    // when a layer is revisited, its new K/V rows are blended into the cells it already
+    // wrote earlier in the same graph, so the cache keeps one slot per physical layer
+    // instead of one per loop visit
+    enum llama_loop_kv_merge {
+        LLAMA_LOOP_KV_MERGE_NONE = 0, // every loop visit gets its own KV slot (default, exact)
+        LLAMA_LOOP_KV_MERGE_MEAN = 1, // running average over the passes
+        LLAMA_LOOP_KV_MERGE_EMA  = 2, // exponential moving average: w_old = loop_kv_decay
+    };
+
     enum llama_context_type {
         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
         LLAMA_CONTEXT_TYPE_MTP     = 1,
@@ -357,6 +367,11 @@ extern "C" {
 
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
+
+        // experimental (llama_loop): KV merge mode across loop passes, requires flash attention
+        enum llama_loop_kv_merge loop_kv_merge;
+        float loop_kv_decay;  // EMA weight of the previous-pass KV (LLAMA_LOOP_KV_MERGE_EMA)
+        bool  loop_kv_renorm; // rescale merged rows to the norm of the new KV rows
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights

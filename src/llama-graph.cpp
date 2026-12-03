@@ -749,6 +749,12 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_v_idxs && self_v_idxs->buffer) {
         mctx->set_input_v_idxs(self_v_idxs, ubatch);
     }
+    if (self_k_idxs32 && self_k_idxs32->buffer) {
+        mctx->set_input_k_idxs32(self_k_idxs32, ubatch);
+    }
+    if (self_v_idxs32 && self_v_idxs32->buffer) {
+        mctx->set_input_v_idxs32(self_v_idxs32, ubatch);
+    }
 
     // the mask is left unallocated when the graph only stores K/V without attending
     // (e.g. DFlash's KV-injection pass)

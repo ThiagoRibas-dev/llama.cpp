@@ -2707,6 +2707,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
+        {"--loop-kv-merge"}, "MODE",
+        "experimental, looped models (llama_loop): how the KV of repeated loop visits is stored\n"
+        "- none: every visit keeps its own KV slot, memory grows with the virtual depth (default)\n"
+        "- mean: blend revisits into one slot with a running average over the passes\n"
+        "- ema:  blend revisits into one slot with an exponential moving average\n"
+        "requires flash attention. merges trade accuracy for KV memory that does not grow with the loop depth",
+        [](common_params & params, const std::string & value) {
+            /**/ if (value == "none") { params.loop_kv_merge = LLAMA_LOOP_KV_MERGE_NONE; }
+            else if (value == "mean") { params.loop_kv_merge = LLAMA_LOOP_KV_MERGE_MEAN; }
+            else if (value == "ema")  { params.loop_kv_merge = LLAMA_LOOP_KV_MERGE_EMA;  }
+            else { throw std::invalid_argument("invalid value"); }
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-kv-decay"}, "F",
+        "experimental, looped models: EMA weight of the previous-pass KV for --loop-kv-merge ema (default: 0.5)",
+        [](common_params & params, const std::string & value) {
+            params.loop_kv_decay = std::stof(value);
+            if (params.loop_kv_decay < 0.0f || params.loop_kv_decay > 1.0f) {
+                throw std::invalid_argument("value out of range [0, 1]");
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-kv-renorm"}, "on|off",
+        "experimental, looped models: rescale merged KV rows to the norm of the new rows (default: off)",
+        [](common_params & params, const std::string & value) {
+            /**/ if (value == "on")  { params.loop_kv_renorm = true;  }
+            else if (value == "off") { params.loop_kv_renorm = false; }
+            else { throw std::invalid_argument("invalid value"); }
+        }
+    ));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"

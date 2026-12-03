@@ -514,6 +514,11 @@ struct common_params {
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
 
+    // experimental (llama_loop): KV merge across loop passes
+    enum llama_loop_kv_merge loop_kv_merge = LLAMA_LOOP_KV_MERGE_NONE;
+    float loop_kv_decay  = 0.5f;  // EMA weight of the previous-pass KV
+    bool  loop_kv_renorm = false; // rescale merged rows to the norm of the new KV rows
+
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
 

@@ -428,6 +428,13 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
+    // I32 copies of the idxs, for ops that require I32 indices (the loop KV merge); may be null
+    ggml_tensor * self_k_idxs32 = nullptr; // I32 [n_batch]
+    ggml_tensor * self_v_idxs32 = nullptr; // I32 [n_batch] or [n_batch*n_embd_v_gqa_max]
+
+    ggml_tensor * get_k_idxs32() const { return self_k_idxs32; }
+    ggml_tensor * get_v_idxs32() const { return self_v_idxs32; }
+
     llm_attn_mask self_attn_mask;
 
     // note: assumes v_rot^2 == I

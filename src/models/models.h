@@ -174,6 +174,9 @@ struct llama_model_llama : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // the layers stored in the file; a loop subclass expands the cache slots past this
+    virtual int n_layer_phys() const { return hparams.n_layer(); }
+
     template <bool embed>
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -201,6 +204,42 @@ struct llama_model_llama_embed : public llama_model_llama {
 
     template <bool embed>
     using graph = llama_model_llama::graph<embed>;
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+// experimental: a llama model whose layers [core_start, core_end) run n_passes times per forward.
+// the loop core is set by the llama.loop.* metadata (start, end, count; optionally varying), which
+// can be injected into a plain llama GGUF with --override-kv. the weights of the revisits are
+// shared, each visit keeps its own KV cache slot; with params.loop_kv_merge the revisits instead
+// blend their K/V into the cache cells of the earlier passes, keeping one slot per physical layer
+struct llama_model_llama_loop : public llama_model_llama {
+    llama_model_llama_loop(const struct llama_model_params & params) : llama_model_llama(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
+
+    int n_layer_phys() const override { return n_phys; }
+
+    uint32_t graph_nodes_per_tensor() const override { return 32; }
+
+    int layer_phys(int il) const {
+        return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+    }
+
+    int      n_phys     = 0;
+    uint32_t core_start = 0;
+    uint32_t core_end   = 0;
+    uint32_t n_passes   = 0;
+    bool     varying    = false; // trained for a varying number of passes
+
+    enum llama_loop_kv_merge merge      = LLAMA_LOOP_KV_MERGE_NONE;
+    float                    merge_decay = 0.5f;
+    bool                     merge_renorm = false;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };

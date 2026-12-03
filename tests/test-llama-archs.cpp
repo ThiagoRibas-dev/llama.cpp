@@ -791,6 +791,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_MUDD_TAP_INDICES,            std::vector<int32_t>({-1, -1, -1, -1, 0, 2, 1, 3}));
     }
 
+    if (arch == LLM_ARCH_LLAMA_LOOP) {
+        // loop the second layer twice; the loader expands the cache to 3 slots (or merges the visits)
+        ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
+        ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+    }
+
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         const bool loop = arch == LLM_ARCH_INKLING2_LOOP;
         ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,   uint32_t(4));
@@ -1272,6 +1280,7 @@ static bool moe_implemented(const llm_arch arch) {
     }
     switch (arch) {
         case LLM_ARCH_LLAMA:
+        case LLM_ARCH_LLAMA_LOOP:
         case LLM_ARCH_GEMMA4:
         case LLM_ARCH_REFACT:
         case LLM_ARCH_MINICPM:

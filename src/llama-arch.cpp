@@ -9,6 +9,7 @@
 static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_CLIP,             "clip"             }, // dummy, only used by llama-quantize
     { LLM_ARCH_LLAMA,            "llama"            },
+    { LLM_ARCH_LLAMA_LOOP,       "llama_loop"       }, // KV keys use the llama prefix, see LLM_KV::operator()
     { LLM_ARCH_LLAMA4,           "llama4"           },
     { LLM_ARCH_DECI,             "deci"             },
     { LLM_ARCH_FALCON,           "falcon"           },
@@ -1420,7 +1421,10 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
 
 std::string LLM_KV::operator()(llm_kv kv) const {
-    std::string name = ::format(LLM_KV_NAMES.at(kv), LLM_ARCH_NAMES.at(arch));
+    // the looped llama shares the llama KV prefix, so that plain llama files can be looped
+    // without renaming their metadata - the file only says general.architecture = llama_loop
+    const llm_arch kv_arch = arch == LLM_ARCH_LLAMA_LOOP ? LLM_ARCH_LLAMA : arch;
+    std::string name = ::format(LLM_KV_NAMES.at(kv), LLM_ARCH_NAMES.at(kv_arch));
 
     if (suffix != nullptr) {
         name += ".";
@@ -1661,6 +1665,7 @@ bool llama_arch_supports_save(llm_arch arch) {
         case LLM_ARCH_CLEF: // the head tensors are not saved
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
+        case LLM_ARCH_LLAMA_LOOP:    // the cache slots are expanded at load, and loop files are plain llama files
         case LLM_ARCH_VLLM_DECISION2:
             return false;
         default:

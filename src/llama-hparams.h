@@ -106,6 +106,9 @@ struct llama_hparams {
     struct llama_hparams_posnet   posnet;
     struct llama_hparams_convnext convnext;
 
+    // experimental (llama_loop): how the KV of looped revisits is merged (llama_loop_kv_merge)
+    uint8_t loop_kv_merge = 0;
+
     uint32_t n_shortconv_l_cache  = 0;
     uint32_t n_sconv_channels     = 0;
 
