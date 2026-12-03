@@ -225,6 +225,13 @@ struct llama_model_llama_loop : public llama_model_llama {
         return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
     }
 
+    // the graph has one visit per cache slot, not one node set per file tensor; scale the
+    // per-tensor budget by the loop expansion so small files with deep loops stay within it
+    uint32_t graph_nodes_per_tensor() const override {
+        const uint32_t n_slot = hparams.n_layer_all;
+        return n_phys ? 32 * ((n_slot + n_phys - 1) / n_phys) : 32;
+    }
+
     int      n_phys     = 0;
     uint32_t core_start = 0;
     uint32_t core_end   = 0;
