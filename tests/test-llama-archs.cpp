@@ -978,7 +978,9 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
+        const enum llama_loop_kv_merge loop_kv_merge = LLAMA_LOOP_KV_MERGE_NONE,
+        const float loop_kv_decay = 0.5f, const bool loop_kv_renorm = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -987,6 +989,9 @@ static llama_model_ptr get_model(
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    model_params.loop_kv_merge  = loop_kv_merge;
+    model_params.loop_kv_decay  = loop_kv_decay;
+    model_params.loop_kv_renorm = loop_kv_renorm;
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -1053,6 +1058,141 @@ static std::vector<float> get_logits(
         }
     }
     return ret;
+}
+
+// the llama_loop KV merge blends the K/V of the repeated loop visits into the cache cells of the
+// earlier passes; check that every mode runs with flash attention, the knobs change the result,
+// the merged path works on a quantized KV cache, and that the flash-attention requirement holds
+static void test_llama_loop_merge(struct gguf_context * gguf_ctx, const size_t seed, const float stdev,
+        size_t & n_tests, size_t & n_failed) {
+    struct merge_cfg {
+        const char * name;
+        enum llama_loop_kv_merge merge;
+        float decay;
+        bool  renorm;
+        ggml_type type_k;
+        ggml_type type_v;
+    };
+    const std::vector<merge_cfg> modes = {
+        {"mean",          LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false, GGML_TYPE_F32,  GGML_TYPE_F32 },
+        {"ema",           LLAMA_LOOP_KV_MERGE_EMA,  0.5f, false, GGML_TYPE_F32,  GGML_TYPE_F32 },
+        {"ema decay 0.9", LLAMA_LOOP_KV_MERGE_EMA,  0.9f, false, GGML_TYPE_F32,  GGML_TYPE_F32 },
+        {"mean renorm",   LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, true,  GGML_TYPE_F32,  GGML_TYPE_F32 },
+        {"mean q8_0 kv",  LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+    };
+
+    // the fixture loops one layer twice; a second gguf with count 3 gives the running mean a
+    // second revisit, where it diverges from the constant-weight ema
+    const std::string kv_count = llama_arch_kv_name(LLM_ARCH_LLAMA_LOOP, LLM_KV_LOOP_COUNT);
+    auto set_loop_count = [&](uint32_t n) {
+        gguf_set_val_u32(gguf_ctx, kv_count.c_str(), n);
+    };
+
+    auto run_mode = [&](const enum llama_loop_kv_merge merge, const float decay, const bool renorm) {
+        llama_model_ptr model = get_model(gguf_ctx, nullptr, seed, stdev, {},
+                LLAMA_SPLIT_MODE_LAYER, nullptr, true, merge, decay, renorm);
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx     = 0;
+        ctx_params.n_threads = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        const std::vector<float> logits = get_logits(model.get(), lctx.get(), get_tokens(4, 128, seed));
+        for (const float v : logits) {
+            if (!std::isfinite(v)) {
+                throw std::runtime_error("non-finite logits");
+            }
+        }
+        return logits;
+    };
+
+    std::vector<std::vector<float>> logits_by_mode(modes.size());
+    for (size_t i = 0; i < modes.size(); i++) {
+        const auto & m = modes[i];
+        n_tests++;
+        try {
+            logits_by_mode[i] = run_mode(m.merge, m.decay, m.renorm);
+            LOG_INF("%s: llama_loop merge '%s' ok\n", __func__, m.name);
+        } catch (const std::exception & err) {
+            LOG_ERR("%s: llama_loop merge '%s' failed: %s\n", __func__, m.name, err.what());
+            n_failed++;
+        }
+    }
+
+    // with one revisit the running mean blends with w_old = 1/2, which equals the ema default decay,
+    // so mean and ema must agree exactly here; a third pass separates them
+    std::vector<float> logits_mean3, logits_ema3;
+    try {
+        set_loop_count(3);
+        logits_mean3 = run_mode(LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false);
+        logits_ema3  = run_mode(LLAMA_LOOP_KV_MERGE_EMA,  0.5f, false);
+    } catch (const std::exception & err) {
+        LOG_ERR("%s: llama_loop merge with loop.count 3 failed: %s\n", __func__, err.what());
+        n_failed++;
+    }
+    set_loop_count(2);
+
+    // the modes and their knobs must change the output, otherwise the parameters do not reach the graph
+    const std::pair<size_t, size_t> must_differ[] = {{1, 2}, {0, 3}};
+    for (const auto & [a, b] : must_differ) {
+        n_tests++;
+        if (logits_by_mode[a].empty() || logits_by_mode[b].empty()) {
+            n_failed++;
+            LOG_ERR("%s: llama_loop merge '%s' vs '%s' missing a result\n", __func__, modes[a].name, modes[b].name);
+            continue;
+        }
+        const double d = nmse(logits_by_mode[a], logits_by_mode[b]);
+        if (d <= 0.0) {
+            n_failed++;
+            LOG_ERR("%s: llama_loop merge '%s' and '%s' produced identical logits\n",
+                    __func__, modes[a].name, modes[b].name);
+        } else {
+            LOG_INF("%s: llama_loop merge '%s' vs '%s' differ, nmse %.3e\n", __func__, modes[a].name, modes[b].name, d);
+        }
+    }
+
+    // mean and ema (decay 0.5) coincide at two passes but must diverge on the second revisit
+    n_tests++;
+    if (!logits_by_mode[0].empty() && !logits_by_mode[1].empty()) {
+        if (logits_by_mode[0].empty() || logits_by_mode[1].empty() ||
+                nmse(logits_by_mode[0], logits_by_mode[1]) > 1e-9) {
+            n_failed++;
+            LOG_ERR("%s: llama_loop merge 'mean' and 'ema' differ on a single revisit\n", __func__);
+        }
+    }
+    n_tests++;
+    if (!logits_mean3.empty() && !logits_ema3.empty()) {
+        const double d = nmse(logits_mean3, logits_ema3);
+        if (d <= 0.0) {
+            n_failed++;
+            LOG_ERR("%s: llama_loop merge 'mean' and 'ema' identical at three passes\n", __func__);
+        } else {
+            LOG_INF("%s: llama_loop merge 'mean' vs 'ema' at 3 passes differ, nmse %.3e\n", __func__, d);
+        }
+    } else {
+        n_failed++;
+        LOG_ERR("%s: llama_loop merge at 3 passes missing a result\n", __func__);
+    }
+
+    // the merge requires flash attention, the context creation without it must fail
+    n_tests++;
+    try {
+        llama_model_ptr model = get_model(gguf_ctx, nullptr, seed, stdev, {},
+                LLAMA_SPLIT_MODE_LAYER, nullptr, true, LLAMA_LOOP_KV_MERGE_MEAN);
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx = 0;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (lctx) {
+            n_failed++;
+            LOG_ERR("%s: llama_loop merge created a context without flash attention\n", __func__);
+        }
+    } catch (const std::exception & err) {
+        LOG_INF("%s: llama_loop merge without flash attention rejected as expected (%s)\n", __func__, err.what());
+    }
 }
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
@@ -1917,6 +2057,11 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE_SWA).c_str(), 10000.0f);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
+            }
+
+            // the llama_loop KV merge modes get their own checks (the KV-shift test below runs with merge disabled)
+            if (arch == LLM_ARCH_LLAMA_LOOP) {
+                test_llama_loop_merge(gguf_ctx.get(), seed, stdev, n_tests, n_failed);
             }
 
             llama_model_ptr model;
