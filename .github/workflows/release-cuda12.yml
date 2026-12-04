@@ -63,7 +63,8 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: write  # create the release / push the tag
+  actions: write   # ccache-clear deletes old caches through the API
 
 concurrency:
   group: release-cuda12-${{ github.ref }}
