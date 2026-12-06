@@ -40,8 +40,11 @@
 # Triggers:
 #   - push a tag starting with 'b' (llama.cpp convention, e.g. b4200) -> builds AND
 #     creates/updates a GitHub release with both tarballs
-#   - workflow_dispatch -> builds the selected branch; fill in "tag_name" to also
-#     create a release, leave empty to get the artifacts from the run page only
+#   - workflow_dispatch -> builds the selected branch and updates the ROLLING
+#     "loop" release (make_latest, assets overwritten). tag_name="none" skips
+#     the release (artifacts on the run page only); any other tag_name creates
+#     a separate one-off release (use this for fast/extra_cmake A/B builds so
+#     they don't overwrite the tuned default)
 #
 # NOTE: GitHub picks this workflow up from the default branch, so this file must
 # exist on master (tag builds read it from the tagged commit, dispatch builds from
@@ -56,9 +59,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (empty = artifacts only, no release)'
+        description: 'Release tag name. Default "loop": every dispatch updates the rolling "loop" release. A tag push (b*) uses the pushed tag. Set "none" for artifacts only (no release), or another name for one-off builds'
         required: false
-        default: ''
+        default: 'loop'
       cuda_architectures:
         description: 'CMAKE_CUDA_ARCHITECTURES (empty = 75, the Tesla T4 / Turing; e.g. "89" = RTX 40xx, "86" = RTX 30xx, "80;89" for several)'
         required: false
@@ -141,6 +144,10 @@ jobs:
           tag=$(printf '%s' "$tag" | sed -e 's/[[:space:]]\+/-/g' -e 's/[^A-Za-z0-9._-]//g' -e 's/^[.-]\+//' -e 's/[.-]\+$//')
           if [ -z "$tag" ]; then
             tag="cuda12-ci-${GITHUB_RUN_ID}"
+          fi
+          # "none" means artifacts only (no release); keep clean artifact names
+          if [ "$tag" = "none" ]; then
+            tag="${{ format('b{0}-cuda12-ci-{1}', steps.version.outputs.build, github.sha) }}"
           fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "Release tag: ${tag}"
@@ -236,7 +243,7 @@ jobs:
           archive: false
 
       - name: Release
-        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.tag_name != '' }}
+        if: ${{ startsWith(github.ref, 'refs/tags/') || (inputs.tag_name != '' && inputs.tag_name != 'none') }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.reltag.outputs.tag }}
