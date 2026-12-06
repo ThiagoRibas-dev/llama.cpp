@@ -61,6 +61,10 @@ on:
         description: 'Fast mode: skip the web UI and build a single CPU variant'
         type: boolean
         default: false
+      extra_cmake:
+        description: 'Extra CMake args appended verbatim for A/B experiments (e.g. -DGGML_CUDA_FORCE_MMQ=ON, -DGGML_LTO=ON); empty = the shipped default build'
+        required: false
+        default: ''
 
 permissions:
   contents: write  # create the release / push the tag
@@ -115,6 +119,10 @@ jobs:
           echo "archs=$archs" >> "$GITHUB_OUTPUT"
           echo "extra=-DCMAKE_CUDA_ARCHITECTURES=$archs" >> "$GITHUB_OUTPUT"
           echo "CUDA arch set: $archs"
+          # short hash of the extra args so different variants get separate ccache keys
+          variant=$(printf '%s' "${{ inputs.extra_cmake }}" | sha256sum | cut -c1-8)
+          echo "variant=$variant" >> "$GITHUB_OUTPUT"
+          echo "CMake variant: $variant"
 
       # the tag lands in a git ref (dispatch tag_name), tar args and file names, so keep it to
       # the characters git allows in a ref: whitespace runs become '-', everything outside
@@ -148,7 +156,7 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
         with:
-          key: release-ubuntu-cuda-12.8-x64-${{ steps.archs.outputs.archs }}-${{ inputs.fast }}
+          key: release-ubuntu-cuda-12.8-x64-${{ steps.archs.outputs.archs }}-${{ inputs.fast }}-${{ steps.archs.outputs.variant }}
           evict-old-files: 1d
           max-size: "5G"
 
@@ -165,6 +173,8 @@ jobs:
             # one CPU backend instead of a library per microarch
             extra="$extra -DGGML_CPU_ALL_VARIANTS=OFF -DLLAMA_BUILD_UI=OFF"
           fi
+          # free-form experiment knob from the dispatch input; empty = the shipped default
+          extra="$extra ${{ inputs.extra_cmake }}"
           cmake -B build \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
@@ -234,4 +244,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          key: release-ubuntu-cuda-12.8-x64-${{ steps.archs.outputs.archs }}-${{ inputs.fast }}
+          key: release-ubuntu-cuda-12.8-x64-${{ steps.archs.outputs.archs }}-${{ inputs.fast }}-${{ steps.archs.outputs.variant }}
