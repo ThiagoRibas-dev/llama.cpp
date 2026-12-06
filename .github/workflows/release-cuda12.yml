@@ -27,6 +27,12 @@
 #   3. ccache - warm runs reuse the compiled objects; the cache is sized to hold
 #      the CUDA fatbins (5G) and keyed by the arch set.
 #   4. concurrency - superseded runs are cancelled.
+#   5. baked T4-tuned defaults (measured A/B, 2026-12-06, 2x T4, Qwen4-35B-A3B
+#      Q4_K_M, fa on, q8_0 KV): GGML_CUDA_FORCE_MMQ=ON +4.2% pp512 alone,
+#      GGML_LTO=ON +5.5% pp512 alone, together +7.4% pp512 (118 -> 127 t/s,
+#      the only variant separated from the baseline at 1 sigma), tg128 flat.
+#      Measured on Turing (arch 75); other archs may prefer cuBLAS - use the
+#      extra_cmake input to experiment per run.
 #   Beyond this file: GitHub paid larger runners (8/16/32 cores, repo settings)
 #   or a self-hosted runner on your own machine (runs-on: [self-hosted]) give
 #   real multi-core; the hosted default is 4 cores.
@@ -184,6 +190,8 @@ jobs:
             -DGGML_CUDA=ON \
             -DGGML_CUDA_NCCL=OFF \
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DGGML_CUDA_FORCE_MMQ=ON \
+            -DGGML_LTO=ON \
             ${{ env.CMAKE_ARGS }} $extra
           cmake --build build --config Release -j $(nproc)
         env:
