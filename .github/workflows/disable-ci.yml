@@ -1,0 +1,72 @@
+# One-shot maintenance: clean the inherited upstream CI off this fork.
+#
+# Upstream (ggml-org/llama.cpp) ships ~45 CI workflows; every push to the fork
+# runs the whole battery even though upstream already runs all of it on the
+# original repo. Run this once from the Actions tab ("Run workflow") and it:
+#   1. cancels any queued/in-progress runs of the battery (skips itself),
+#   2. disables every workflow except the fork's own three:
+#        sync-upstream.yml   - the daily upstream-merge bot
+#        release-cuda12.yml  - the T4 release pipeline
+#        disable-ci.yml      - this maintenance workflow (re-run any time; new
+#                              upstream workflows can only arrive through
+#                              manual web syncs, since the sync bot keeps
+#                              workflow files out of its pushes)
+#
+# Re-enabling anything: Actions tab -> pick the workflow -> "Enable workflow".
+#
+# Why this exists: disabling workflows and cancelling runs need the
+# `actions: write` scope. A fine-grained PAT without Actions access gets 403
+# ("Resource not accessible by personal access token"), but GITHUB_TOKEN CAN
+# hold actions: write - it is granted below.
+
+name: Disable inherited CI
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+
+jobs:
+  clean:
+    name: cancel backlog + disable upstream workflows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel queued/in-progress battery runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SKIP: Disable inherited CI
+        run: |
+          for st in queued in_progress; do
+            gh api --paginate "repos/$REPO/actions/runs?per_page=100&status=$st" \
+              -q '.workflow_runs[] | [.id, .name] | @tsv' |
+            while IFS=$'\t' read -r id name; do
+              [ "$name" = "$SKIP" ] && continue
+              if gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null 2>&1; then
+                echo "cancelled $id ($name)"
+              fi
+            done
+          done
+          echo "backlog sweep done"
+
+      - name: Disable all workflows except the fork's own
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          KEEP: .github/workflows/sync-upstream.yml .github/workflows/release-cuda12.yml .github/workflows/disable-ci.yml
+        run: |
+          gh api "repos/$REPO/actions/workflows?per_page=100" \
+            -q '.workflows[] | [.id, .path, .state] | @tsv' |
+          while IFS=$'\t' read -r id path state; do
+            skip=""
+            for k in $KEEP; do [ "$path" = "$k" ] && skip=1; done
+            if [ -z "$skip" ] && [ "$state" = "active" ]; then
+              if gh api -X PUT "repos/$REPO/actions/workflows/$id/disable" >/dev/null 2>&1; then
+                echo "disabled: $path ($id)"
+              else
+                echo "::warning::could not disable $path ($id)"
+              fi
+            fi
+          done
+          echo "sweep done - everything not listed above is disabled"
