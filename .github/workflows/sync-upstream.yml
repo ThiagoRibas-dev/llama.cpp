@@ -11,7 +11,15 @@
 #                loop patch, the merge is aborted and the job fails visibly
 #                instead of pushing a broken state; fix it with a manual rebase
 #
-# Alternative one-off syncs: the "Sync fork" button on the repo page, or
+# Workflow files are NOT synced: upstream sometimes changes files under
+# .github/workflows/ itself (new CI workflows, cache migrations), and pushing
+# ANY workflow-file change requires the `workflows` permission, which
+# GITHUB_TOKEN cannot hold - that scope exists only for GitHub Apps and PATs
+# with the workflow scope - so such pushes are rejected server-side ("refusing
+# to allow a GitHub App to create or update workflow ... without 'workflows'
+# permission"). Each job restores the pre-merge .github/workflows/ into the
+# merge commit before pushing: sync commits never carry workflow-file changes.
+## Alternative one-off syncs: the "Sync fork" button on the repo page, or
 #   gh repo sync ThiagoRibas-dev/llama.cpp -b master
 #
 # Optional: also mirror upstream release tags into the fork (each b* tag then
@@ -67,6 +75,16 @@ jobs:
           fi
           echo "updated=true" >> "$GITHUB_OUTPUT"
 
+      - name: Keep fork workflows out of the push
+        if: steps.merge.outputs.updated == 'true'
+        run: |
+          # see the header: workflow-file changes cannot be pushed by
+          # GITHUB_TOKEN; restore the pre-merge state into the merge commit
+          if ! git diff --quiet HEAD^ HEAD -- .github/workflows/; then
+            git checkout HEAD^ -- .github/workflows/
+            git commit --amend --no-edit
+          fi
+
       - name: Push
         if: steps.merge.outputs.updated == 'true'
         run: git push origin master
@@ -116,6 +134,16 @@ jobs:
             exit 1
           fi
           echo "updated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Keep fork workflows out of the push
+        if: steps.merge.outputs.updated == 'true'
+        run: |
+          # see the header: workflow-file changes cannot be pushed by
+          # GITHUB_TOKEN; restore the pre-merge state into the merge commit
+          if ! git diff --quiet HEAD^ HEAD -- .github/workflows/; then
+            git checkout HEAD^ -- .github/workflows/
+            git commit --amend --no-edit
+          fi
 
       - name: Push
         if: steps.merge.outputs.updated == 'true'
