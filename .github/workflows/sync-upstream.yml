@@ -82,9 +82,18 @@ jobs:
         if: steps.merge.outputs.updated == 'true'
         run: |
           # see the header: workflow-file changes cannot be pushed by
-          # GITHUB_TOKEN; restore the pre-merge state into the merge commit
+          # GITHUB_TOKEN; restore the pre-merge state into the merge commit.
+          # --no-renames lists copies (A) and removals (D) explicitly; files
+          # ADDED by the merge must be removed - checkout of HEAD^ cannot
+          # delete index entries it does not contain (run #14 bug)
           if ! git diff --quiet HEAD^ HEAD -- .github/workflows/; then
-            git checkout HEAD^ -- .github/workflows/
+            git diff --name-status --no-renames HEAD^ HEAD -- .github/workflows/ |
+            while read -r st f; do
+              case "$st" in
+                A) git rm -q "$f" ;;
+                *) git checkout HEAD^ -- "$f" ;;
+              esac
+            done
             git commit --amend --no-edit
           fi
 
@@ -141,9 +150,18 @@ jobs:
         if: steps.merge.outputs.updated == 'true'
         run: |
           # see the header: workflow-file changes cannot be pushed by
-          # GITHUB_TOKEN; restore the pre-merge state into the merge commit
+          # GITHUB_TOKEN; restore the pre-merge state into the merge commit.
+          # --no-renames lists copies (A) and removals (D) explicitly; files
+          # ADDED by the merge must be removed - checkout of HEAD^ cannot
+          # delete index entries it does not contain (run #14 bug)
           if ! git diff --quiet HEAD^ HEAD -- .github/workflows/; then
-            git checkout HEAD^ -- .github/workflows/
+            git diff --name-status --no-renames HEAD^ HEAD -- .github/workflows/ |
+            while read -r st f; do
+              case "$st" in
+                A) git rm -q "$f" ;;
+                *) git checkout HEAD^ -- "$f" ;;
+              esac
+            done
             git commit --amend --no-edit
           fi
 
