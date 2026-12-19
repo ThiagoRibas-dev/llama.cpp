@@ -7,9 +7,12 @@
 #   master     - merge (GitHub's own "Sync fork" button does the same); the
 #                fork's custom commits (the CI workflows) only add files under
 #                .github/workflows/, so conflicts with upstream are not expected
-#   llama-loop - merge best-effort: when an upstream change conflicts with the
-#                loop patch, the merge is aborted and the job fails visibly
-#                instead of pushing a broken state; fix it with a manual rebase
+#   llama-loop - runs AFTER the master job (needs: master) and merges the
+#                fork's own master, which already contains everything new from
+#                upstream: the chain is upstream -> fork master -> llama-loop.
+#                When a fork-master change conflicts with the loop patch, the
+#                merge is aborted and the job fails visibly instead of pushing
+#                a broken state; fix it with a manual rebase
 #
 # Workflow files are NOT synced: upstream sometimes changes files under
 # .github/workflows/ itself (new CI workflows, cache migrations), and pushing
@@ -19,7 +22,7 @@
 # to allow a GitHub App to create or update workflow ... without 'workflows'
 # permission"). Each job restores the pre-merge .github/workflows/ into the
 # merge commit before pushing: sync commits never carry workflow-file changes.
-## Alternative one-off syncs: the "Sync fork" button on the repo page, or
+# Alternative one-off syncs: the "Sync fork" button on the repo page, or
 #   gh repo sync ThiagoRibas-dev/llama.cpp -b master
 #
 # Optional: also mirror upstream release tags into the fork (each b* tag then
@@ -100,7 +103,8 @@ jobs:
       #     git push origin --tags
 
   llama-loop:
-    name: merge upstream into llama-loop
+    name: merge fork master into llama-loop
+    needs: master # chain: upstream -> master (job above) -> llama-loop
     continue-on-error: true # keep master syncing even when the loop patch conflicts
     runs-on: ubuntu-latest
     steps:
@@ -115,22 +119,20 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Fetch upstream
-        run: |
-          git remote add upstream "$UPSTREAM"
-          git fetch upstream master --no-tags
+      - name: Fetch fork master
+        run: git fetch origin master --no-tags
 
-      - name: Merge upstream master
+      - name: Merge fork master
         id: merge
         run: |
-          if git merge-base --is-ancestor upstream/master HEAD; then
-            echo "llama-loop is already up to date with upstream"
+          if git merge-base --is-ancestor origin/master HEAD; then
+            echo "llama-loop is already up to date with fork master"
             echo "updated=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! git merge --no-edit -m "Merge upstream master into llama-loop (sync bot)" upstream/master; then
+          if ! git merge --no-edit -m "Merge fork master into llama-loop (sync bot)" origin/master; then
             git merge --abort || true
-            echo "::error::upstream merge conflicted with the loop patch - rebase llama-loop manually onto upstream/master"
+            echo "::error::fork-master merge conflicted with the loop patch - rebase llama-loop manually onto fork/master"
             exit 1
           fi
           echo "updated=true" >> "$GITHUB_OUTPUT"
