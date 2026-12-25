@@ -1,0 +1,148 @@
+name: Windows notebook CUDA build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Fork branch, tag, or commit to build'
+        type: string
+        required: true
+        default: master
+      force_mmq:
+        description: 'Force CUDA MMQ (experimental A/B build)'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows-notebook:
+    name: Windows x64 - RTX 3070 Ti laptop
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      SOURCE_REF: ${{ inputs.source_ref }}
+      FORCE_MMQ: ${{ inputs.force_mmq && 'ON' || 'OFF' }}
+    steps:
+      # The setup action comes from the revision containing THIS workflow,
+      # not the user-selected source ref, which may be an older revision.
+      - name: Check out workflow support files
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-config
+          persist-credentials: false
+
+      - name: Check out selected source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install CUDA 13.5
+        uses: ./workflow-config/.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '13.5'
+          cuda_arch: x64
+
+      - name: Ensure Ninja is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Ninja installation failed: $LASTEXITCODE" }
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { throw 'Ninja not found on PATH' }
+
+      - name: Configure and build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake -S source -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=OFF ^
+            -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_CPU=ON ^
+            -DGGML_CPU_ALL_VARIANTS=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_SSE42=ON ^
+            -DGGML_AVX=ON ^
+            -DGGML_AVX2=ON ^
+            -DGGML_BMI2=ON ^
+            -DGGML_AVX512=OFF ^
+            -DGGML_AVX512_VBMI=OFF ^
+            -DGGML_AVX512_VNNI=OFF ^
+            -DGGML_AVX512_BF16=OFF ^
+            -DGGML_AVX_VNNI=OFF ^
+            -DGGML_CUDA=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES=86 ^
+            -DGGML_CUDA_GRAPHS=ON ^
+            -DGGML_CUDA_FORCE_MMQ=%FORCE_MMQ% ^
+            -DGGML_LTO=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_BORINGSSL=ON
+          if errorlevel 1 exit /b 1
+          cmake --build build --config Release --parallel 3
+          if errorlevel 1 exit /b 1
+
+      - name: Stage and verify files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'build/bin/Release'
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'notebook-package'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          foreach ($name in @('llama-server.exe', 'llama-cli.exe', 'llama-bench.exe', 'llama-cvector-generator.exe')) {
+            if (-not (Test-Path (Join-Path $bin $name) -PathType Leaf)) {
+              throw "Build did not produce $name"
+            }
+          }
+          Copy-Item -Path (Join-Path $bin '*') -Destination $stage -Recurse -Force
+
+          # This build links the CUDA runtime and cuBLAS dynamically. Ship the
+          # matching DLLs from the toolkit used by this job, not another release.
+          $cudaBins = @((Join-Path $env:CUDA_PATH 'bin'), (Join-Path $env:CUDA_PATH 'bin/x64'))
+          foreach ($pattern in @('cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll')) {
+            $found = @()
+            foreach ($dir in $cudaBins) {
+              if (Test-Path $dir) {
+                $found += @(Get-ChildItem -Path $dir -Filter $pattern -File)
+              }
+            }
+            if ($found.Count -eq 0) { throw "CUDA runtime missing: $pattern under $env:CUDA_PATH" }
+            foreach ($file in $found) { Copy-Item $file.FullName -Destination $stage -Force }
+          }
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'source/LICENSE') $stage
+          $sha = (& git -C (Join-Path $env:GITHUB_WORKSPACE 'source') rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $sha) { throw 'Could not resolve source commit' }
+          $info = @(
+            "Source repository: $env:GITHUB_REPOSITORY",
+            "Requested source ref: $env:SOURCE_REF",
+            "Resolved source commit: $sha",
+            "Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID",
+            "Build timestamp (UTC): $([DateTime]::UtcNow.ToString('u'))",
+            'Target: Windows x64; CPU AVX2/BMI2; CUDA sm_86',
+            'Toolkit: CUDA 13.5; CUDA runtime DLLs bundled',
+            "CUDA FORCE_MMQ: $env:FORCE_MMQ",
+            'CUDA graphs: ON; LTO: OFF; dynamic backend loading: OFF',
+            'CI checks file presence; GPU inference is not tested on hosted runners.'
+          )
+          $info | Set-Content (Join-Path $stage 'BUILD-INFO.txt') -Encoding utf8
+          $info | ForEach-Object { Write-Host $_ }
+          Get-ChildItem $stage -File | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload notebook binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-notebook-cuda-sm86-mmq-${{ env.FORCE_MMQ }}-${{ github.run_id }}
+          path: notebook-package/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
