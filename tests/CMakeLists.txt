@@ -230,6 +230,32 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+if (GGML_CPU)
+    if (NOT GGML_BACKEND_DL)
+        llama_build_and_test(test-cvec-nemochonk.cpp LABEL "main behavior backend" LINK ggml ggml-cpu)
+    endif()
+    llama_build(test-cvec-nemochonk-inference.cpp)
+    set(NEMO_CVEC_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-nemochonk-cvec")
+    file(MAKE_DIRECTORY "${NEMO_CVEC_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-nemochonk-cvec-model LABEL "main behavior backend"
+        ARGS -a "^nemochonk$" -s 1 -o "${NEMO_CVEC_MODEL_DIR}")
+    set_tests_properties(test-generate-nemochonk-cvec-model PROPERTIES FIXTURES_SETUP nemochonk-cvec-model)
+    llama_test(test-cvec-nemochonk-inference LABEL "main behavior backend"
+        ARGS "${NEMO_CVEC_MODEL_DIR}/nemochonk-moe.gguf")
+    set_tests_properties(test-cvec-nemochonk-inference PROPERTIES FIXTURES_REQUIRED nemochonk-cvec-model)
+    if (LLAMA_BUILD_TOOLS AND NOT GGML_BACKEND_DL AND NOT EMSCRIPTEN)
+        add_test(NAME test-cvec-nemochonk-generator COMMAND ${CMAKE_COMMAND}
+            "-DGENERATOR=$<TARGET_FILE:llama-cvector-generator>"
+            "-DMODEL=${NEMO_CVEC_MODEL_DIR}/nemochonk-moe.gguf"
+            "-DOUT_DIR=${NEMO_CVEC_MODEL_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/test-cvec-nemochonk-generator.cmake")
+        set_tests_properties(test-cvec-nemochonk-generator PROPERTIES
+            LABELS "main behavior backend" FIXTURES_REQUIRED nemochonk-cvec-model FIXTURES_SETUP nemochonk-cvec-vectors)
+        llama_test(test-cvec-nemochonk-inference NAME test-cvec-nemochonk-generated-gguf LABEL "main behavior backend"
+            ARGS "${NEMO_CVEC_MODEL_DIR}/nemochonk-moe.gguf" "${NEMO_CVEC_MODEL_DIR}/mean.gguf" "${NEMO_CVEC_MODEL_DIR}/pca.gguf")
+        set_tests_properties(test-cvec-nemochonk-generated-gguf PROPERTIES FIXTURES_REQUIRED nemochonk-cvec-vectors)
+    endif()
+endif()
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")

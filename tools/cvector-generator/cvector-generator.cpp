@@ -7,6 +7,8 @@
 #include "llama.h"
 #include "pca.hpp"
 #include "mean.hpp"
+#include "cvector-utils.h"
+#include "../../src/llama-cvec-nemochonk.h"
 
 #include <clocale>
 
@@ -60,6 +62,9 @@ struct callback_data {
 
     int n_layers = 0;
     int n_tokens = 0;
+    int n_embd = 0;
+    bool nemochonk = false;
+    bool capture_error = false;
     bool is_eval_pos = true;
 
     // each element of the vector correspond to one layer
@@ -96,6 +101,46 @@ struct callback_data {
         }
     }
 
+    // NemoChonk's l_out is [n_stream, n_embd * n_tokens], not the
+    // [n_embd, n_tokens] expected by the ordinary generator path.
+    void save_nemochonk_layer(struct ggml_tensor * t, int il) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] != 3 ||
+            t->ne[1] != int64_t(n_embd)*n_tokens || t->ne[2] != 1 || t->ne[3] != 1) {
+            fprintf(stderr, "unexpected NemoChonk activation shape or type for %s\n", t->name);
+            capture_error = true;
+            return;
+        }
+        if (ctx_ggml == nullptr) {
+            struct ggml_init_params params_ggml = {
+                /*.mem_size   =*/ ggml_tensor_overhead() * n_layers * 3u,
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ctx_ggml = ggml_init(params_ggml);
+        }
+        auto & layers = is_eval_pos ? v_pos : v_neg;
+        if (layers.empty()) {
+            layers.resize(n_layers - 1, nullptr);
+        }
+        if (layers[il] != nullptr) {
+            fprintf(stderr, "duplicate NemoChonk activation for layer %d\n", il);
+            capture_error = true;
+            return;
+        }
+        std::vector<float> src(ggml_nelements(t));
+        ggml_backend_tensor_get(t, src.data(), 0, ggml_nbytes(t));
+        auto * pooled = ggml_new_tensor_2d(ctx_ggml, GGML_TYPE_F32, n_embd, n_tokens);
+        pooled->data = malloc(ggml_nbytes(pooled));
+        if (pooled->data == nullptr) {
+            fprintf(stderr, "failed to allocate pooled NemoChonk activation\n");
+            capture_error = true;
+            return;
+        }
+        ggml_set_name(pooled, ggml_get_name(t));
+        llama_cvec_nemochonk_mean_streams(src.data(), static_cast<float *>(pooled->data), t->ne[0], n_embd, n_tokens);
+        layers[il] = pooled;
+    }
+
     // calculate diff (v_pos - v_neg) and place the result back to v_pos
     // all zero rows in the diff tensor will also be removed
     // NOTE: final layer is ignored. we only have (n_layers - 1) to process
@@ -117,19 +162,9 @@ struct callback_data {
     // delete zero rows from a given 2D tensor
     struct ggml_tensor * filter_nonzero_rows(struct ggml_tensor * a) {
         //printf("filter_nonzero_rows\n");
-        auto is_row_all_zeros = [](struct ggml_tensor * t, int row, float eps) -> bool {
-            // check if given row containing all zero elements
-            int n_cols = t->ne[0]; // hint: should be equal to n_embd
-            for (int col = 0; col < n_cols; ++col) {
-                if (ggml_get_f32_nd(t, col, row, 0, 0) > eps) {
-                    return false;
-                }
-            }
-            return true;
-        };
         std::vector<int> rows_to_copy; // the idx of non-zero cols (to be copied to row of diff_filtered)
         for (int i_row = 0; i_row < a->ne[1]; i_row++) {
-            if (!is_row_all_zeros(a, i_row, 1e-6)) {
+            if (cvector_row_has_nonzero(a, i_row, 1e-6f)) {
                 rows_to_copy.push_back(i_row);
             }
         }
@@ -162,9 +197,9 @@ struct callback_data {
 
     // we don't implement destructor, because we want to reuse callback_data. we just want to free the tensors
     void reset() {
-        for (auto ptr : v_pos) free(ptr->data);
-        for (auto ptr : v_neg) free(ptr->data);
-        for (auto ptr : v_diff_filtered) free(ptr->data);
+        for (auto ptr : v_pos) if (ptr) free(ptr->data);
+        for (auto ptr : v_neg) if (ptr) free(ptr->data);
+        for (auto ptr : v_diff_filtered) if (ptr) free(ptr->data);
         v_pos.clear();
         v_neg.clear();
         v_diff_filtered.clear();
@@ -331,6 +366,20 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     static const char * l_out_name = "l_out";
     const bool is_l_out = strncmp(t->name, l_out_name, strlen(l_out_name)) == 0;
 
+    if (cb_data->nemochonk) {
+        int il = -1;
+        int used = 0;
+        const bool capture = is_l_out && std::sscanf(t->name, "l_out-%d%n", &il, &used) == 1 &&
+            t->name[used] == '\0' && il >= 0 && il < cb_data->n_layers - 1;
+        if (ask) {
+            return capture;
+        }
+        if (capture) {
+            cb_data->save_nemochonk_layer(t, il);
+        }
+        return true;
+    }
+
     if (ask) {
         return is_l_out;
     }
@@ -431,26 +480,41 @@ int main(int argc, char ** argv) {
 
     auto * model = llama_init->model();
     auto * ctx   = llama_init->context();
+    if (!model || !ctx) {
+        fprintf(stderr, "failed to initialize model or context\n");
+        return 1;
+    }
 
     // int n_ctx = llama_n_ctx(ctx);
     int n_layers = llama_model_n_layer(model);
     int n_embd = llama_model_n_embd(model);
 
     // get model hint param (a.k.a model arch name)
-    char model_hint[128];
+    char model_hint[128] = {};
     llama_model_meta_val_str(model, "general.architecture", model_hint, 128);
+    cb_data.nemochonk = std::strcmp(model_hint, "nemochonk") == 0;
+    cb_data.n_embd = n_embd;
 
     // init train_context
     train_context ctx_train(n_embd, n_layers);
 
     // load and prepare entries for training
-    prepare_entries(params, ctx_train);
+    if (prepare_entries(params, ctx_train) != 0) {
+        return 1;
+    }
 
     // we have to pretokenize everything because otherwise we don't know how much overhead to allocate ctx_diffs_wrapped
     std::vector<tokenized_prompt> tokenized_prompts;
     size_t n_total_tokens = 0;
     for (size_t i = 0; i < ctx_train.positive_entries.size(); ++i) {
         tokenized_prompt t(ctx, ctx_train.positive_entries[i], ctx_train.negative_entries[i]);
+        if (cb_data.nemochonk && (t.max_seq_len > llama_n_ctx(ctx) ||
+                t.max_seq_len > llama_n_batch(ctx) || t.max_seq_len > llama_n_ubatch(ctx))) {
+            fprintf(stderr, "NemoChonk pair %zu has %zu tokens; ctx, batch and ubatch must each fit the full pair "
+                    "(current: %u, %u, %u)\n", i + 1, t.max_seq_len,
+                    llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx));
+            return 1;
+        }
         n_total_tokens += 2 * t.max_seq_len;
         tokenized_prompts.push_back(std::move(t));
     }
@@ -471,11 +535,27 @@ int main(int argc, char ** argv) {
 
         cb_data.is_eval_pos = true;
         success = get_hidden_layers(ctx, t.tokens_pos);
-        if (!success) break;
+        if (!success || cb_data.capture_error) {
+            fprintf(stderr, "failed to evaluate positive example %zu\n", i + 1);
+            cb_data.reset();
+            return 1;
+        }
 
         cb_data.is_eval_pos = false;
         success = get_hidden_layers(ctx, t.tokens_neg);
-        if (!success) break;
+        if (!success || cb_data.capture_error) {
+            fprintf(stderr, "failed to evaluate negative example %zu\n", i + 1);
+            cb_data.reset();
+            return 1;
+        }
+        if (cb_data.nemochonk && (cb_data.v_pos.size() != size_t(n_layers - 1) ||
+                cb_data.v_neg.size() != size_t(n_layers - 1) ||
+                std::any_of(cb_data.v_pos.begin(), cb_data.v_pos.end(), [](auto * p) { return p == nullptr; }) ||
+                std::any_of(cb_data.v_neg.begin(), cb_data.v_neg.end(), [](auto * p) { return p == nullptr; }))) {
+            fprintf(stderr, "missing NemoChonk layer activations for pair %zu; no vector written\n", i + 1);
+            cb_data.reset();
+            return 1;
+        }
 
         // calculate diff and remove all zero rows
         auto v_diff_filtered = cb_data.calc_diff();

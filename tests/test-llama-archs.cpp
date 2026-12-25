@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-model.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1531,15 +1532,37 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             if (!moe && moe_mandatory(arch)) {
                 continue;
             }
-            if (!llama_arch_supports_save(arch) || !arch_supported(arch)) {
+            // NemoChonk lacks the general model saver, but the synthetic test
+            // model can be serialized directly from its original metadata and
+            // CPU tensors below. This is a test fixture, not a model exporter.
+            if ((!llama_arch_supports_save(arch) && !(arch == LLM_ARCH_NEMOCHONK && !arch_filter.empty())) || !arch_supported(arch)) {
                 LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                 continue;
             }
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, arch == LLM_ARCH_NEMOCHONK ? 4 : 0);
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
             const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe.gguf" : "-dense.gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
-            llama_model_save_to_file(model.get(), path.c_str());
+            if (arch == LLM_ARCH_NEMOCHONK) {
+                gguf_context_ptr out(gguf_init_empty());
+                gguf_set_kv(out.get(), gguf_ctx.get());
+                std::vector<std::vector<uint8_t>> tensor_data;
+                tensor_data.reserve(model->tensors_by_name.size());
+                for (const auto & [name, tensor] : model->tensors_by_name) {
+                    if (gguf_find_tensor(out.get(), name.c_str()) >= 0) {
+                        continue; // a tied tensor can occur more than once
+                    }
+                    tensor_data.emplace_back(ggml_nbytes(tensor));
+                    ggml_backend_tensor_get(tensor, tensor_data.back().data(), 0, tensor_data.back().size());
+                    gguf_add_tensor(out.get(), tensor);
+                    gguf_set_tensor_data(out.get(), name.c_str(), tensor_data.back().data());
+                }
+                if (!gguf_write_to_file(out.get(), path.c_str(), false)) {
+                    throw std::runtime_error("failed to write synthetic NemoChonk fixture");
+                }
+            } else {
+                llama_model_save_to_file(model.get(), path.c_str());
+            }
             const std::uintmax_t size = std::filesystem::file_size(path);
             LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
         }

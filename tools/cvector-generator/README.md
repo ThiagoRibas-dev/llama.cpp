@@ -27,6 +27,28 @@ Related PRs:
 # Then, have a look at "cvector" section
 ```
 
+## Experimental NemoChonk support
+
+NemoChonk has multiple hyper-connection residual streams per token rather
+than a single residual vector. When collecting training activations, this
+implementation averages the streams to an `n_embd`-wide activation. During
+inference the resulting vector is added equally to all streams at the selected
+trunk layer. Thus the pooled activation changes by exactly the loaded vector.
+This is an experimental convention: successful generation does not establish
+that the resulting vector steers a real model in the intended direction.
+
+The output uses the existing `direction.N` GGUF layout and the generator's
+existing layer-number convention. Keep a full positive/negative pair within
+one physical microbatch: for each pair, its longer tokenized example must fit
+within `--ctx-size`, `--batch-size`, and `--ubatch-size`. Larger batches can
+require substantially more memory. Use representative held-out examples to
+check both the steered behavior and unintended changes.
+
+Control vectors are applied to the NemoChonk target trunk. The MTP draft graph
+is not steered by this change; speculative-decoding performance and behavior
+have not been validated. A synthetic CPU fixture tests generation and inference,
+but the real model and CUDA backends need their own validation.
+
 ## Tips and tricks
 
 If you have multiple lines per prompt, you can escape the newline character (change it to `\n`). For example:

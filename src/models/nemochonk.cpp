@@ -1,4 +1,6 @@
 #include "models.h"
+#include "llama-adapter.h"
+#include "llama-cvec-nemochonk.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -275,6 +277,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             }
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
+        // The standard vector has one value per embedding feature. Apply it
+        // equally to all hyper-connection streams, after the layer residual.
+        streams = llama_cvec_nemochonk_apply(ctx0, streams, cvec->tensor_for(il), n_embd, n_tokens);
         cb(streams, "l_out", il);
     }
     return read(model.hc_head_read, model.output_norm, -1);
