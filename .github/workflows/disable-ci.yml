@@ -4,9 +4,10 @@
 # runs the whole battery even though upstream already runs all of it on the
 # original repo. Run this once from the Actions tab ("Run workflow") and it:
 #   1. cancels any queued/in-progress runs of the battery (skips itself),
-#   2. disables every workflow except the fork's own three:
+#   2. disables every workflow except the fork's own four:
 #        sync-upstream.yml   - the daily upstream-merge bot
 #        release-cuda12.yml  - the T4 release pipeline
+#        windows-notebook-build.yml - the notebook CUDA build
 #        disable-ci.yml      - this maintenance workflow (re-run any time; new
 #                              upstream workflows can only arrive through
 #                              manual web syncs, since the sync bot keeps
@@ -54,7 +55,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          KEEP: .github/workflows/sync-upstream.yml .github/workflows/release-cuda12.yml .github/workflows/disable-ci.yml
+          KEEP: .github/workflows/sync-upstream.yml .github/workflows/release-cuda12.yml .github/workflows/windows-notebook-build.yml .github/workflows/disable-ci.yml
         run: |
           gh api "repos/$REPO/actions/workflows?per_page=100" \
             -q '.workflows[] | [.id, .path, .state] | @tsv' |
