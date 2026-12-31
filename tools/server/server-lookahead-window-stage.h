@@ -30,7 +30,11 @@ public:
     // Reports ownership of the cloned state, not process RSS or allocator use.
     bool has_snapshot() const noexcept { return staged_ != nullptr; }
 
+    uint64_t base_revision() const noexcept { return revision_; }
     bool same_live_revision() const noexcept { return live_.get_revision() == revision_; }
+    bool matches_revision(uint64_t expected_revision) const noexcept {
+        return revision_ == expected_revision && same_live_revision();
+    }
     bool ready_to_commit() const noexcept {
         return !terminal_ && !failed_ && staged_ && same_live_revision();
     }

@@ -51,6 +51,9 @@ public:
     std::chrono::nanoseconds clone_time() const { return clone_time_; }
     std::chrono::nanoseconds proposal_time() const { return proposal_time_; }
 
+    // Reports ownership of the cloned or swapped-out sampler, not allocator RSS.
+    bool has_snapshot() const noexcept { return staged_ != nullptr; }
+
     // Pointer equality does not detect in-place sampler mutation; caller must serialize.
     bool same_live_sampler() const noexcept { return live_.get() == original_; }
     bool ready_to_commit() const noexcept {
@@ -78,6 +81,7 @@ public:
         } catch (...) {
             proposal_time_ += std::chrono::steady_clock::now() - start;
             failed_ = true;
+            staged_.reset();
             throw;
         }
     }
@@ -93,6 +97,7 @@ public:
             return token;
         } catch (...) {
             failed_ = true;
+            staged_.reset();
             throw;
         }
     }
@@ -101,10 +106,12 @@ public:
     bool commit() noexcept {
         if (!ready_to_commit()) {
             terminal_ = true;
+            staged_.reset();
             return false;
         }
         live_.swap(staged_);
         terminal_ = true;
+        staged_.reset();
         return true;
     }
 

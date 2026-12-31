@@ -44,6 +44,14 @@ public:
     bool owns(llama_memory_t memory, uint64_t generation) const {
         return owns(memory) && generation == generation_;
     }
+    // Permanently disable reuse of this lease when the caller already verified
+    // ownership of `generation` (including right after commit() released IDs if
+    // a downstream stage commit fails). Never poisons a different generation.
+    void poison(uint64_t generation) noexcept {
+        if (generation != 0 && generation == generation_) {
+            poisoned_ = true;
+        }
+    }
 
     // Reject stale internal IDs before making any changes. Sequence copy has no
     // status return, so verify the copied position bounds and clean up on error.

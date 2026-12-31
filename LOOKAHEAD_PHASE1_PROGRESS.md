@@ -348,3 +348,32 @@ Lookahead remains unintegrated into the server scheduler. Streaming, cancellatio
   lookahead HTTP mode, process-memory reservation, GPU validation or benchmark
   was added. Separate commit calls are not atomic; a real coordinator must
   enforce quarantine and lifecycle ownership before exposing any response.
+
+## Audit fixes for round commit handoff
+
+- Added generation-scoped poisoning (`poison(generation)`) on
+  `server_lookahead_sequences` and invoked it from `server_lookahead_round_commit`
+  whenever quarantine occurs on an owned lease, including post-KV partial
+  commit failures (`sampler`/`window` commit failure after `lease.commit()`
+  released temporary IDs) and explicit `quarantine()`. Unowned or reacquired
+  generations and mismatched memories are never poisoned. Context-level server
+  invalidation remains the caller's responsibility.
+- Exposed `reference_revision()` on `server_lookahead_round_batch` and
+  `base_revision()` / `matches_revision()` on `server_lookahead_window_stage`,
+  requiring `batch_window_revision` in `server_lookahead_round_commit` so
+  window mutations between batch creation/decode and stage construction
+  quarantine both `commit()` and `cancel()` instead of committing cross-revision
+  n-grams or claiming recoverability. Updated the model sampler test to
+  construct stages before decoding.
+- Released `server_lookahead_sampling`'s cloned/swapped-out `common_sampler`
+  immediately on successful `commit()`, failed `commit()`, and exceptions in
+  `proposal()` / `target()`, exposing `has_snapshot()` for deterministic checks.
+- Expanded unit and model-backed tests to pair real `server_lookahead_sequences`
+  with real `server_lookahead_window_stage` across commit, cancel, reject,
+  post-KV partial failure, explicit quarantine, pre/post-stage stale windows,
+  replaced samplers, and overflowed sampler rounds, plus temporary-argument
+  `static_assert`s in `test-server-component`.
+- Validation: 18/18 selected CPU CTests, the no-tools `test-lookahead-commit`
+  build/test, 15/15 pinned-reference differential configurations, ASan/UBSan
+  verification of all three audit reproducers, and 2,000 randomized ASan/UBSan
+  state-machine iterations passed.

@@ -9,6 +9,7 @@
 #include "../tools/server/server-lookahead.h"
 #include "../tools/server/server-lookahead-budget.h"
 #include "../tools/server/server-lookahead-round-batch.h"
+#include "../tools/server/server-lookahead-round-commit.h"
 #include "../tools/server/server-lookahead-window-stage.h"
 #include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-lookahead-sampling.h"
@@ -60,6 +61,20 @@ static_assert(!std::is_constructible<lookahead_round, llama_context *, int64_t, 
               llama_token, llama_pos, const lookahead_lease &&>::value, "const temporary lease must be rejected");
 static_assert(!std::is_constructible<lookahead_round, llama_context *, int64_t, lookahead_state &&,
               llama_token, llama_pos, lookahead_lease &&>::value, "two temporary arguments must be rejected");
+using lookahead_commit = server_lookahead_round_commit<
+        lookahead_lease, server_lookahead_sampling, server_lookahead_window_stage>;
+static_assert(std::is_constructible<lookahead_commit, lookahead_lease &, server_lookahead_sampling &,
+              server_lookahead_window_stage &, llama_memory_t, uint64_t, uint64_t, llama_pos, llama_seq_id, int32_t>::value,
+              "lvalue round commit must remain supported");
+static_assert(!std::is_constructible<lookahead_commit, lookahead_lease &&, server_lookahead_sampling &,
+              server_lookahead_window_stage &, llama_memory_t, uint64_t, uint64_t, llama_pos, llama_seq_id, int32_t>::value,
+              "temporary lease must be rejected by commit coordinator");
+static_assert(!std::is_constructible<lookahead_commit, lookahead_lease &, server_lookahead_sampling &&,
+              server_lookahead_window_stage &, llama_memory_t, uint64_t, uint64_t, llama_pos, llama_seq_id, int32_t>::value,
+              "temporary sampler stage must be rejected by commit coordinator");
+static_assert(!std::is_constructible<lookahead_commit, lookahead_lease &, server_lookahead_sampling &,
+              server_lookahead_window_stage &&, llama_memory_t, uint64_t, uint64_t, llama_pos, llama_seq_id, int32_t>::value,
+              "temporary window stage must be rejected by commit coordinator");
 
 // unit tests for server internal components, no model required
 // NOTE: end-to-end tests live in tools/server/tests
