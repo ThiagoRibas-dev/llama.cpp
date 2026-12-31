@@ -6,6 +6,7 @@ set(TARGET server-context)
 
 add_library(${TARGET} STATIC
     server-batch.h
+    server-lookahead-sequences.h
     server-chat.cpp
     server-chat.h
     server-task.cpp

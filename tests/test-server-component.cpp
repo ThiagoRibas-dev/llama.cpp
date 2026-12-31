@@ -6,6 +6,7 @@
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-lookahead.h"
+#include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
 #include "../tools/server/server-schema.h"
@@ -2391,6 +2392,24 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_lookahead_sequence_lease(testing & t) {
+    auto invalid = [](int slots, uint32_t capacity, int width, int max_ngrams) {
+        try { server_lookahead_sequences lease(slots, capacity, width, max_ngrams); }
+        catch (const std::invalid_argument &) { return true; }
+        return false;
+    };
+    t.assert_true("reject multiple slots", invalid(2, 10, 2, 2));
+    t.assert_true("reject insufficient capacity", invalid(1, 4, 2, 2));
+    t.assert_true("reject bad width", invalid(1, 5, 0, 2));
+    t.assert_true("reject excessive width", invalid(1, 1000, 129, 2));
+    t.assert_true("reject bad candidate count", invalid(1, 5, 2, 0));
+    server_lookahead_sequences lease(1, 6, 2, 2);
+    t.assert_true("deterministic IDs", lease.ids() == std::vector<llama_seq_id>({0, 1, 2, 3, 4}));
+    t.assert_true("reject null memory", !lease.acquire(nullptr));
+    t.assert_true("idle remains idle", !lease.active());
+    t.assert_true("release idle", lease.release());
+}
+
 static void test_server_sequence_capacity(testing & t) {
     common_params params;
     params.n_parallel = 2;
@@ -2636,6 +2655,7 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("lookahead_sequence_lease",         test_lookahead_sequence_lease);
     t.test("server_sequence_capacity",         test_server_sequence_capacity);
     t.test("server_batch_memberships",         test_server_batch_memberships);
     t.test("server_lookahead_reference",       test_server_lookahead_reference);

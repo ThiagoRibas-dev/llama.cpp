@@ -4,6 +4,7 @@
 #include "common.h"
 #include "llama.h"
 #include "../tools/server/server-lookahead.h"
+#include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-batch.h"
 
 #include <algorithm>
@@ -18,7 +19,7 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) return 1;
     constexpr int W = 2, J = 3, G = 2;
     params.n_parallel = 1;
-    params.n_seq_capacity = W + G + 1;
+    params.n_seq_capacity = W + G + 2; // one extra sentinel sequence
     params.kv_unified = true;
     params.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, J + 1);
     llama_backend_init();
@@ -46,13 +47,20 @@ int main(int argc, char ** argv) {
 
     auto prompt_batch = common_batch_get_one(coupled, prompt);
     if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, prompt_batch.get()) != 0) return 1;
-    for (int id = 1; id < 1 + W + G; ++id) llama_memory_seq_cp(llama_get_memory(coupled), 0, id, -1, -1);
+    auto memory = llama_get_memory(coupled);
+    const llama_seq_id sentinel = W + G + 1;
+    llama_memory_seq_cp(memory, 0, sentinel, -1, -1);
+    const auto sentinel_min = llama_memory_seq_pos_min(memory, sentinel);
+    const auto sentinel_max = llama_memory_seq_pos_max(memory, sentinel);
+    server_lookahead_sequences lease(1, llama_n_seq_max(coupled), W, G);
+    if (!lease.acquire(memory) || !lease.active() || lease.acquire(memory)) {
+        fprintf(stderr, "could not exclusively acquire lookahead sequences\n"); return 1;
+    }
 
     server_lookahead_reference state(n_vocab, W, J, G);
     // Populate a verification candidate in addition to the Jacobi rows.
     state.advance({prompt.back(), prompt.back()}, true);
-    std::vector<llama_seq_id> ids{0, 1, 2, 3, 4};
-    auto plan = state.plan(100, (llama_pos) prompt.size(), ids);
+    auto plan = state.plan(100, (llama_pos) prompt.size(), lease.ids());
     if (plan.candidates.empty()) { fprintf(stderr, "candidate fixture is empty\n"); return 1; }
     server_batch combined;
     combined.init(coupled, (int32_t) plan.rows.size(), llama_model_n_embd_inp(model));
@@ -120,6 +128,55 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "greedy mismatch at row %zu: batched %d serial %d\n", row, actual_best, expected_best); return 1;
         }
         ++checked;
+    }
+    const auto owner_min = llama_memory_seq_pos_min(memory, 0);
+    const auto owner_max = llama_memory_seq_pos_max(memory, 0);
+    if (!lease.release() || lease.active() || !lease.release()) {
+        fprintf(stderr, "lookahead sequence release failed\n"); return 1;
+    }
+    for (size_t i = 1; i < lease.ids().size(); ++i) {
+        if (llama_memory_seq_pos_min(memory, lease.ids()[i]) != -1 || llama_memory_seq_pos_max(memory, lease.ids()[i]) != -1) {
+            fprintf(stderr, "lookahead sequence not cleared\n"); return 1;
+        }
+    }
+    if (llama_memory_seq_pos_min(memory, 0) != owner_min || llama_memory_seq_pos_max(memory, 0) != owner_max ||
+        llama_memory_seq_pos_min(memory, sentinel) != sentinel_min || llama_memory_seq_pos_max(memory, sentinel) != sentinel_max) {
+        fprintf(stderr, "lookahead cleanup affected owner or sentinel\n"); return 1;
+    }
+    // A stale internal ID must be rejected without clearing it or the sentinel.
+    llama_memory_seq_cp(memory, 0, lease.ids()[1], -1, -1);
+    if (lease.acquire(memory) || lease.active() || llama_memory_seq_pos_max(memory, lease.ids()[1]) != owner_max ||
+        llama_memory_seq_pos_max(memory, sentinel) != sentinel_max) {
+        fprintf(stderr, "stale internal sequence was not safely rejected\n"); return 1;
+    }
+    if (!llama_memory_seq_rm(memory, lease.ids()[1], -1, -1) || !lease.acquire(memory) || !lease.release()) {
+        fprintf(stderr, "lookahead sequence reuse failed\n"); return 1;
+    }
+    // Position metadata alone is not enough: continue both the owner and an
+    // unrelated sentinel and compare their logits with serial re-evaluation.
+    for (const llama_seq_id seq : {llama_seq_id(0), sentinel}) {
+        std::vector<llama_token> history = prompt;
+        if (seq == 0) history.push_back(plan.rows[0].token);
+        history.push_back(prompt.back());
+        common_batch next(coupled);
+        next.add(history.back(), (llama_pos) history.size() - 1, seq, true);
+        if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, next.get()) != 0) return 1;
+        llama_memory_clear(llama_get_memory(serial.get()), true);
+        common_batch linear(serial.get());
+        for (size_t i = 0; i < history.size(); ++i) {
+            linear.clear();
+            linear.add(history[i], (llama_pos) i, 0, i + 1 == history.size());
+            if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, linear.get()) != 0) return 1;
+        }
+        const float * observed = llama_get_logits_ith(coupled, 0);
+        const float * expected = llama_get_logits_ith(serial.get(), -1);
+        if (!observed || !expected) { fprintf(stderr, "missing continuation logits\n"); return 1; }
+        for (int k = 0; k < n_vocab; ++k) {
+            if (!std::isfinite(observed[k]) || !std::isfinite(expected[k]) ||
+                std::abs((double) observed[k] - expected[k]) > 0.05 + 0.005 * std::abs((double) expected[k])) {
+                fprintf(stderr, "cleanup corrupted continuation for sequence %d token %d\n", seq, k); return 1;
+            }
+        }
     }
     printf("serial oracle passed: %d output rows, %zu candidates, max absolute logit difference %.8g\n", checked, plan.candidates.size(), worst);
     const int expected_outputs = 1 + (J - 1) * (int) plan.candidates.size() + W;
