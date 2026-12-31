@@ -27,6 +27,9 @@ public:
     server_lookahead_window_stage(const server_lookahead_window_stage &) = delete;
     server_lookahead_window_stage & operator=(const server_lookahead_window_stage &) = delete;
 
+    // Reports ownership of the cloned state, not process RSS or allocator use.
+    bool has_snapshot() const noexcept { return staged_ != nullptr; }
+
     void advance(const std::vector<llama_token> & samples, bool first_sample) {
         try {
             if (terminal_ || failed_ || !staged_ || live_.get_revision() != revision_) {
@@ -35,21 +38,32 @@ public:
             staged_->advance(samples, first_sample);
         } catch (...) {
             failed_ = true;
+            staged_.reset();
             throw;
         }
     }
 
-    // Call only after deciding the round can commit. A successful swap cannot
-    // throw, but coordination with KV and sampler commit is the caller's job.
+    // Call only after deciding the round can commit. Swaps and in-place token
+    // copies cannot throw, but KV/sampler coordination is the caller's job.
     bool commit() noexcept {
         if (terminal_) return false;
         terminal_ = true;
-        if (failed_ || !staged_ || live_.get_revision() != revision_) return false;
+        if (failed_ || !staged_ || live_.get_revision() != revision_) {
+            staged_.reset();
+            return false;
+        }
         if (staged_->revision_ != revision_) {
             live_.count.swap(staged_->count);
             live_.head.swap(staged_->head);
             live_.pool.swap(staged_->pool);
-            live_.levels.swap(staged_->levels);
+            // Dimensions cannot change in a reference state or its clone.
+            // Copy tokens in place so window row/element views remain valid
+            // across this commit; integer assignment cannot throw or allocate.
+            for (size_t i = 0; i < live_.levels.size(); ++i) {
+                for (size_t j = 0; j < live_.levels[i].size(); ++j) {
+                    live_.levels[i][j] = staged_->levels[i][j];
+                }
+            }
             live_.revision_ = staged_->revision_;
         }
         staged_.reset();

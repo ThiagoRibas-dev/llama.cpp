@@ -177,6 +177,10 @@ public:
     int32_t get_width() const { return width; }
     int32_t get_ngram_size() const { return ngram_size; }
     int32_t get_max_ngrams() const { return max_ngrams; }
+    // Borrowed view; it must not outlive this state. A window-stage commit
+    // updates tokens in place, so existing row/element references remain valid
+    // across that commit and observe the new values. Callers must serialize
+    // access; do not assume stability across other mutations of the state.
     const std::vector<std::vector<llama_token>> & window() const { return levels; }
 
 private:

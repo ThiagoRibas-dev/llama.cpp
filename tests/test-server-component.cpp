@@ -2680,11 +2680,18 @@ static void test_lookahead_window_stage(testing & t) {
     }
     t.assert_true("discard preserves live state", state.get_revision() == 0 && matches());
     {
+        const auto & borrowed_row = state.window().front();
+        const auto * borrowed_data = borrowed_row.data();
         server_lookahead_window_stage staged(state, budget);
         staged.advance({20, 21}, true);
         staged.advance({}, false);
         t.assert_true("live unchanged before commit", state.get_revision() == 0 && matches());
         t.assert_true("commit succeeds once", staged.commit() && !staged.commit());
+        const bool stable = &borrowed_row == &state.window().front() && borrowed_data == state.window().front().data();
+        t.assert_true("borrowed row and token storage survive commit", stable);
+        if (stable) t.assert_true("borrowed row sees committed data", borrowed_row == std::vector<llama_token>({20, 21}) &&
+                borrowed_data[0] == 20 && borrowed_data[1] == 21);
+        t.assert_true("committed stage releases snapshot", !staged.has_snapshot());
         oracle.advance({20, 21}, true);
         oracle.advance({}, false);
         t.assert_true("all committed plans match independent oracle", state.get_revision() == 2 && matches());
@@ -2698,7 +2705,11 @@ static void test_lookahead_window_stage(testing & t) {
         failed.advance({22, 23}, true);
         bool invalid = false;
         try { failed.advance({V, 0}, true); } catch (const std::invalid_argument &) { invalid = true; }
-        t.assert_true("invalid update cannot commit partial state", invalid && !failed.commit() &&
+        t.assert_true("invalid update promptly releases clone", invalid && !failed.has_snapshot());
+        bool inactive = false;
+        try { failed.advance({}, false); } catch (const std::logic_error &) { inactive = true; }
+        t.assert_true("failed stage cannot resume", inactive && !failed.has_snapshot());
+        t.assert_true("invalid update cannot commit partial state", !failed.commit() && !failed.has_snapshot() &&
                 state.get_revision() == rev && matches());
     }
     {
@@ -2708,7 +2719,8 @@ static void test_lookahead_window_stage(testing & t) {
         winner.advance({26, 27}, true);
         t.assert_true("winner commits", winner.commit());
         oracle.advance({26, 27}, true);
-        t.assert_true("stale stage rejected", !old.commit() && !old.commit() && matches());
+        t.assert_true("stale stage rejected and clone released", !old.commit() && !old.has_snapshot() &&
+                !old.commit() && matches());
     }
     {
         server_lookahead_window_stage old(state, budget);
@@ -2716,7 +2728,7 @@ static void test_lookahead_window_stage(testing & t) {
         oracle.advance({28, 29}, true);
         bool stale = false;
         try { old.advance({}, false); } catch (const std::logic_error &) { stale = true; }
-        t.assert_true("stale advance rejects and closes", stale && !old.commit() && matches());
+        t.assert_true("stale advance rejects and releases clone", stale && !old.has_snapshot() && !old.commit() && matches());
     }
     {
         const auto rev = state.get_revision();

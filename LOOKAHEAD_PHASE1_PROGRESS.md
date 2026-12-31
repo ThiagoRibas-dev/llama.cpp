@@ -293,3 +293,24 @@ Lookahead remains unintegrated into the server scheduler. Streaming, cancellatio
 - CPU Qwen regressions: 14/14 selected CTests and 15/15 separate pinned-example
   differential configurations passed. The latter checks the reference trace,
   not the staged-window integration. No performance or GPU claim is made.
+
+## Staged-window audit fixes
+
+- A successful window-stage commit now copies the fixed-size token rows into
+  the existing live window storage instead of swapping and destroying that
+  storage. Borrowed row and token-element views therefore survive that commit
+  and observe its new values. The view still must not outlive the reference
+  state; callers must serialize access and must not assume this guarantee for
+  other state mutations. An AddressSanitizer/UBSan rerun of the audited
+  borrowed-row reproducer completed without an error.
+- A failed stage advance or rejected stale commit now releases the stage clone
+  immediately while leaving the live state unchanged; repeated use remains
+  rejected. Component tests verify actual clone ownership before and after
+  each path, without depending on RSS. The original memory repro also showed
+  the clone released before destruction on this Linux build (RSS is allocator-
+  and platform-dependent).
+- 14/14 selected CPU Qwen/component/sampling/KV CTests passed; an additional
+  ASan/UBSan randomized oracle check passed 900 staged cases across 36 W/J/G
+  configurations. This does not prove correctness on other models or backends.
+  Scheduler integration, request lifecycle, and atomic KV/sampler/window
+  coordination remain unimplemented.
