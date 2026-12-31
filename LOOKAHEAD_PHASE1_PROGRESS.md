@@ -45,7 +45,35 @@ cmake --build build-phase1 --target test-lookahead-serial -j 2
 
 The user-provided `unsloth/Qwen3-0.6B-GGUF` Q4_0 file had SHA-256 `33bcc57074ec7b6eada5a90651ee546ec0c2b271002c22baf9f1b2dd1e8f75cb`. Two prompts passed on the CPU build, checking five output rows each; the maximum observed absolute logit difference was zero in these runs. The small synthetic model also passed, with maximum difference `0.0069122314`; the test requires matching greedy tokens and `abs(diff) <= 0.05 + 0.005*abs(reference logit)`. A separately compiled, intentionally mutated Qwen batch failed the logit comparison, as expected. These are correctness checks, not representative performance results.
 
-The reference differential script also passed all five settings on Qwen in ordinary and strongly biased greedy modes. A normal unmodified server completion returned HTTP 200 and eight output tokens on this model. Neither validates a lookahead-enabled server, which still does not exist. Large downloaded model files may not persist in workspace snapshots; the download source and hash above allow them to be restored.
+### Restoring the Qwen test model and rerunning model-backed tests
+
+The exact user-specified GGUF used for these checks is **Qwen3-0.6B-Q4_0.gguf** from `unsloth/Qwen3-0.6B-GGUF`:
+
+<https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_0.gguf?download=true>
+
+The link follows the repository's `main` branch, not an immutable revision. Verify the SHA-256 after downloading; if it differs, it is not the same artifact that produced the results recorded here. The model is not stored in this Git repository and no build or test downloads it automatically.
+
+From the repository root on a Linux CPU machine with CMake, Ninja, a C/C++ compiler, Python 3 and curl installed:
+
+```sh
+mkdir -p "$HOME/models"
+curl -fL 'https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_0.gguf?download=true' \
+  -o "$HOME/models/Qwen3-0.6B-Q4_0.gguf"
+printf '%s  %s\n' '33bcc57074ec7b6eada5a90651ee546ec0c2b271002c22baf9f1b2dd1e8f75cb' \
+  "$HOME/models/Qwen3-0.6B-Q4_0.gguf" | sha256sum -c -
+
+cmake -S . -B build-lookahead-tests -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+  -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON \
+  -DLLAMA_BUILD_SERVER=ON \
+  -DLLAMA_LOOKAHEAD_TEST_MODEL="$HOME/models/Qwen3-0.6B-Q4_0.gguf"
+cmake --build build-lookahead-tests --target \
+  test-server-component test-lookahead-serial test-lookahead-rounds -j 2
+ctest --test-dir build-lookahead-tests --output-on-failure \
+  -R '^(test-server-component|lookahead-model-.*)$'
+```
+
+The model-backed cases check serial logits, ordinary and biased multi-round greedy parity, and long-prompt chunking. They are correctness checks, not benchmarks or end-to-end server tests. The reference differential script also passed all five settings on Qwen in ordinary and strongly biased greedy modes. A normal unmodified server completion returned HTTP 200 and eight output tokens on this model. Neither validates a lookahead-enabled server, which still does not exist.
 
 ## Server batch representation batch
 
