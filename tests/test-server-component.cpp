@@ -1,8 +1,10 @@
 #include "testing.h"
+#include "test-server-lookahead-oracle.h"
 
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-lookahead.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
 #include "../tools/server/server-schema.h"
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <regex>
@@ -2387,6 +2390,179 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_server_lookahead_reference(testing & t) {
+    t.test("batch and window", [&](testing & t) {
+        server_lookahead_reference state(320, 5, 4, 2);
+        const std::vector<llama_seq_id> ids{0, 1, 2, 3, 4, 5, 6, 7};
+        auto first = state.plan(100, 20, ids);
+        t.assert_equal("initial rows", (size_t) 15, first.rows.size());
+        t.assert_true("root memberships", first.rows[0].seq_ids == ids);
+        t.assert_true("first window memberships", first.rows[1].seq_ids == std::vector<llama_seq_id>({2, 3, 4, 5}));
+        t.assert_equal("first window position", (llama_pos) 21, first.rows[1].pos);
+        t.assert_equal("window logits count", (size_t) 5, first.window_rows.size());
+        t.assert_equal("first window logits row", 10, first.window_rows[0]);
+        t.assert_true("empty candidate pool", first.candidates.empty());
+
+        state.advance({10, 11, 12, 13, 14}, true);
+        auto second = state.plan(100, 21, ids);
+        t.assert_equal("second rows", (size_t) 18, second.rows.size());
+        t.assert_equal("one candidate", (size_t) 1, second.candidates.size());
+        t.assert_true("trajectory tokens", second.candidates[0].tokens == std::vector<llama_token>({100, 100, 100, 10}));
+        t.assert_true("candidate batch indices", second.candidates[0].rows == std::vector<int32_t>({0, 1, 2, 3}));
+        t.assert_equal("candidate id", (llama_seq_id) 6, second.candidates[0].seq_id);
+        t.assert_true("candidate membership", second.rows[1].seq_ids == std::vector<llama_seq_id>({6}));
+        t.assert_equal("window output shifted", 13, second.window_rows[0]);
+        state.advance({}, false);
+        t.assert_true("later acceptance shifts samples", state.window()[1] == std::vector<llama_token>({10, 11, 12, 13, 14}));
+        t.assert_true("later acceptance copies first level", state.window()[2] == state.window()[0]);
+    });
+    t.test("pool deduplication and eviction", [&](testing & t) {
+        server_lookahead_reference state(320, 1, 3, 2);
+        const std::vector<llama_seq_id> ids{0, 1, 2, 3};
+        state.advance({100}, true);
+        state.advance({100}, true);
+        auto one = state.plan(100, 0, ids);
+        t.assert_equal("deduplicated", (size_t) 1, one.candidates.size());
+        state.advance({101}, true);
+        state.advance({102}, true);
+        auto two = state.plan(100, 0, ids);
+        t.assert_equal("bounded ring", (size_t) 2, two.candidates.size());
+        t.assert_true("ring wraps", two.candidates[0].tokens == std::vector<llama_token>({100, 101, 102}));
+        t.assert_true("second slot retained", two.candidates[1].tokens == std::vector<llama_token>({100, 100, 101}));
+    });
+    t.test("independent state and batch oracle", [&](testing & t) {
+        bool ok = true;
+        size_t duplicates = 0, evictions = 0;
+        for (const int width : {1, 2, 5, 8}) {
+            for (const int depth : {3, 4, 5}) {
+                for (const int capacity : {1, 2, 4}) {
+                    server_lookahead_reference state(320, width, depth, capacity);
+                    lookahead_oracle oracle(width, depth, capacity);
+                    std::vector<llama_seq_id> ids;
+                    for (int i = 0; i < 1 + width + capacity; ++i) ids.push_back(10 + i * 2);
+                    std::mt19937 rng(1000 + width * 100 + depth * 10 + capacity);
+                    for (int round = 0; round < 80 && ok; ++round) {
+                        // Small token domain creates collisions, duplicates, and ring evictions.
+                        std::vector<llama_token> samples(width);
+                        for (auto & token : samples) token = 100 + (rng() % 9);
+                        const bool first = round % 4 != 3;
+                        state.advance(first ? samples : std::vector<llama_token>{}, first);
+                        oracle.advance(samples, first);
+                        // Compare every key, not only the current generated token.
+                        for (int key = 0; key < 320; ++key) {
+                            if (!oracle.matches(state, key, 20, ids)) { ok = false; break; }
+                        }
+                    }
+                    duplicates += oracle.duplicates;
+                    evictions += oracle.evictions;
+                }
+            }
+        }
+        t.assert_true("all windows, pool buckets, candidates and rows match", ok);
+        t.assert_true("oracle exercised duplicate filtering", duplicates > 0);
+        t.assert_true("oracle exercised ring eviction", evictions > 0);
+    });
+    t.test("candidate verification", [&](testing & t) {
+        server_lookahead_plan plan;
+        plan.rows.push_back({100, 0, {4, 11, 12, 13}, true});
+        const std::vector<std::vector<llama_token>> tokens{{100, 21, 22, 23}, {100, 21, 32, 33}, {100, 41, 42, 43}};
+        for (int g = 0; g < 3; ++g) {
+            server_lookahead_candidate c;
+            c.seq_id = 11 + g;
+            c.tokens = tokens[g];
+            c.rows.push_back(0);
+            for (int j = 1; j < 4; ++j) {
+                c.rows.push_back((int32_t) plan.rows.size());
+                plan.rows.push_back({tokens[g][j], j, {c.seq_id}, true});
+            }
+            plan.candidates.push_back(c);
+        }
+        // Reference-style independent active-set loop. The sampled sequence is
+        // scripted, so no claim is made about sampler or model-logit correctness.
+        auto compare = [&](const std::vector<llama_token> & samples, const std::vector<int32_t> & expected_rows,
+                           const std::vector<llama_seq_id> & expected_ids) {
+            server_lookahead_verifier verifier(plan);
+            std::vector<bool> active(3, true);
+            size_t v = 0;
+            for (; v < samples.size(); ++v) {
+                if (verifier.done()) return false;
+                int first = -1;
+                if (v > 0) for (int g = 0; g < 3; ++g) if (active[g]) { first = g; break; }
+                const int32_t row = first < 0 ? 0 : plan.candidates[first].rows[v];
+                const llama_seq_id id = first < 0 ? 4 : plan.candidates[first].seq_id;
+                const auto pick = verifier.pick();
+                if (pick.row != row || pick.row != expected_rows[v] || pick.seq_id != id ||
+                    pick.seq_id != expected_ids[v] || pick.accepted != (int32_t) v) return false;
+                for (int g = 0; g < 3; ++g) {
+                    if (active[g] && (v + 1 == 4 || tokens[g][v + 1] != samples[v])) active[g] = false;
+                }
+                verifier.accept(samples[v]);
+            }
+            const bool reference_done = v >= 4 || std::none_of(active.begin(), active.end(), [](bool a) { return a; });
+            return verifier.done() == reference_done;
+        };
+        t.assert_true("no match", compare({7}, {0}, {4}));
+        t.assert_true("partial match", compare({21, 7}, {0, 1}, {4, 11}));
+        t.assert_true("switch matching branch", compare({21, 32, 33, 9}, {0, 1, 5, 6}, {4, 11, 12, 12}));
+        t.assert_true("full match", compare({41, 42, 43, 9}, {0, 7, 8, 9}, {4, 13, 13, 13}));
+        t.assert_true("stop before resolution", compare({21}, {0}, {4}));
+        auto empty = plan;
+        empty.candidates.clear();
+        server_lookahead_verifier no_candidates(empty);
+        t.assert_equal("empty pool root row", 0, no_candidates.pick().row);
+        no_candidates.accept(9);
+        t.assert_true("empty pool done", no_candidates.done());
+        auto bad = plan;
+        bad.candidates[0].rows[1] = INT32_MAX;
+        bool rejected = false;
+        try { server_lookahead_verifier invalid(bad); } catch (const std::invalid_argument &) { rejected = true; }
+        t.assert_true("bad row rejected", rejected);
+    });
+    t.test("maximum dimensions", [&](testing & t) {
+        server_lookahead_reference state(320, 128, 32, 128);
+        lookahead_oracle oracle(128, 32, 128);
+        std::vector<llama_seq_id> ids(257);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = (llama_seq_id) i;
+        std::vector<llama_token> samples(128, 100);
+        state.advance(samples, true);
+        oracle.advance(samples, true);
+        t.assert_true("max dimensions match oracle", oracle.matches(state, 100, 0, ids));
+    });
+    t.test("reject invalid inputs", [&](testing & t) {
+        auto fails = [](const std::function<void()> & f) {
+            try { f(); } catch (const std::invalid_argument &) { return true; }
+            return false;
+        };
+        t.assert_true("ngram too short", fails([] { server_lookahead_reference state(320, 1, 2, 2); }));
+        t.assert_true("vocab too small", fails([] { server_lookahead_reference state(100, 5, 4, 2); }));
+        t.assert_true("pool limit", fails([] { server_lookahead_reference state(2000000000, 5, 4, 128); }));
+        t.assert_true("metadata included in cap", fails([] { server_lookahead_reference state(33554432, 1, 3, 1); }));
+        const auto estimate = server_lookahead_reference::estimated_payload_bytes(320, 5, 4, 2);
+        t.assert_true("estimate includes token pool and indices", estimate > (uint64_t) 320 * (2 * 3 * sizeof(llama_token) + 2 * sizeof(int32_t)));
+        int32_t lo = 101, hi = 33554432;
+        while (lo + 1 < hi) {
+            const int32_t mid = lo + (hi - lo) / 2;
+            if (server_lookahead_reference::estimated_payload_bytes(mid, 1, 3, 1) <= server_lookahead_reference::payload_limit) lo = mid;
+            else hi = mid;
+        }
+        t.assert_true("last estimate under cap", server_lookahead_reference::estimated_payload_bytes(lo, 1, 3, 1) <= server_lookahead_reference::payload_limit);
+        t.assert_true("next estimate over cap", server_lookahead_reference::estimated_payload_bytes(hi, 1, 3, 1) > server_lookahead_reference::payload_limit);
+        server_lookahead_reference state(320, 5, 4, 2);
+        t.assert_true("duplicate ids", fails([&] { state.plan(100, 0, {0, 1, 2, 3, 4, 5, 6, 6}); }));
+        t.assert_true("bad sample", fails([&] { state.advance({10, 11, 12, 13, 320}, true); }));
+        t.assert_true("invalid sample leaves window unchanged", state.window()[0] == std::vector<llama_token>({100, 101, 102, 103, 104}));
+        t.assert_true("position overflow", fails([&] { state.plan(100, INT32_MAX, {0, 1, 2, 3, 4, 5, 6, 7}); }));
+        auto last = state.plan(100, INT32_MAX - 6, {0, 1, 2, 3, 4, 5, 6, 7});
+        t.assert_equal("last representable position", (llama_pos) INT32_MAX, last.rows.back().pos);
+        t.assert_true("position after last", fails([&] { state.plan(100, INT32_MAX - 5, {0, 1, 2, 3, 4, 5, 6, 7}); }));
+        server_lookahead_reference narrow(320, 1, 3, 1);
+        narrow.advance({100}, true);
+        auto narrow_last = narrow.plan(100, INT32_MAX - 2, {0, 1, 2});
+        t.assert_equal("narrow candidate boundary", (llama_pos) INT32_MAX, narrow_last.rows[2].pos);
+        t.assert_true("narrow candidate overflow", fails([&] { narrow.plan(100, INT32_MAX - 1, {0, 1, 2}); }));
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -2399,6 +2575,7 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("server_lookahead_reference",       test_server_lookahead_reference);
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);

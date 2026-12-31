@@ -1,0 +1,59 @@
+--- lookahead.cpp
++++ lookahead-instrumented.cpp
+@@ -0,0 +1,2 @@
++#include "server-lookahead.h"
++#include <cstdlib>
+@@ -52,3 +54,3 @@
+-    const int W = 15; // lookahead window
+-    const int N = 5;  // n-gram size
+-    const int G = 15; // max verification n-grams
++    const int W = std::getenv("LA_W") ? std::atoi(std::getenv("LA_W")) : 15; // lookahead window
++    const int N = std::getenv("LA_J") ? std::atoi(std::getenv("LA_J")) : 5;  // n-gram size
++    const int G = std::getenv("LA_G") ? std::atoi(std::getenv("LA_G")) : 15; // max verification n-grams
+@@ -167,0 +170,3 @@
++
++    server_lookahead_reference reference_check(llama_vocab_n_tokens(vocab), W, N, G);
++    int trace_rounds = 0;
+@@ -262,0 +268,25 @@
++        {
++            const auto expected = reference_check.plan(id, n_past, seq_id_all);
++            if (expected.rows.size() != batch.tokens.size() || expected.candidates.size() != ngrams_cur.size()) {
++                fprintf(stderr, "DIFF round=%d row/candidate count\n", trace_rounds); return 42;
++            }
++            for (size_t i = 0; i < expected.rows.size(); ++i) {
++                const auto & actual = batch.tokens[i];
++                const auto & wanted = expected.rows[i];
++                std::vector<llama_seq_id> ids{actual.seq_id};
++                ids.insert(ids.end(), actual.seq_ids_extra.begin(), actual.seq_ids_extra.end());
++                if (actual.id != wanted.token || actual.pos[0] != wanted.pos || actual.output != wanted.output || ids != wanted.seq_ids) {
++                    fprintf(stderr, "DIFF round=%d row=%zu\n", trace_rounds, i); return 42;
++                }
++            }
++            for (size_t i = 0; i < expected.candidates.size(); ++i) {
++                if (expected.candidates[i].tokens != ngrams_cur[i].tokens || expected.candidates[i].rows != ngrams_cur[i].i_batch || expected.candidates[i].seq_id != ngrams_cur[i].seq_id) {
++                    fprintf(stderr, "DIFF round=%d candidate=%zu\n", trace_rounds, i); return 42;
++                }
++            }
++            if (reference_check.window() != tokens_j) { fprintf(stderr, "DIFF window\n"); return 42; }
++            ++trace_rounds;
++        }
++
++        server_lookahead_verifier selector_check(reference_check.plan(id, n_past, seq_id_all));
++
+@@ -290,0 +321,6 @@
++            if (selector_check.done()) { fprintf(stderr, "SELECTOR early done round=%d depth=%d\n", trace_rounds, v); return 43; }
++            const auto selector_pick = selector_check.pick();
++            if (selector_pick.row != i_batch || selector_pick.seq_id != seq_id_best || selector_pick.accepted != v) {
++                fprintf(stderr, "SELECTOR mismatch round=%d depth=%d row=%d/%d id=%d/%d\n", trace_rounds, v, selector_pick.row, i_batch, selector_pick.seq_id, seq_id_best); return 43;
++            }
++
+@@ -320,0 +357,2 @@
++
++            selector_check.accept(id);
+@@ -384,0 +423,2 @@
++            reference_check.advance(v == 0 ? tokens_j[N - 2] : std::vector<llama_token>{}, v == 0);
++
+@@ -442,0 +483 @@
++        if (!selector_check.done()) { fprintf(stderr, "SELECTOR not done round=%d\n", trace_rounds); return 43; }
+@@ -474,0 +516 @@
++    fprintf(stderr, "DIFFERENTIAL rounds=%d accepted=%d\n", trace_rounds, n_accept);
