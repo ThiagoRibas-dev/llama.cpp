@@ -469,3 +469,5 @@ endif()
 
 # Optional model-backed serial mask check; pass a compatible local GGUF with -m.
 llama_build(test-lookahead-serial.cpp LINK llama-common mtmd)
+# Optional model-backed multi-round greedy parity check; requires a local GGUF.
+llama_build(test-lookahead-rounds.cpp LINK llama-common mtmd)

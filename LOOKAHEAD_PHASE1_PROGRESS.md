@@ -70,3 +70,14 @@ The Qwen Q4_0 model-backed test exercises acquire, double-acquire rejection, bra
 The single-slot lease now has an explicit `commit(selected, round_start, end)` for validated pure-attention test contexts. It accepts the owner root (no match) or an owned verification sequence, transfers only the evaluated interval to the owner using sequence-scoped removal/copy, and cleans the temporary IDs. It rejects invalid selections/positions before mutation. If a mutation or cleanup check fails, the lease is marked poisoned; a future server integration must quarantine that context and must not stream the decision before safe commit. This is not transactional rollback and is not wired into a request or streaming path.
 
 The model-backed test checks no-match, partial-match and full-match path commits. For partial and full commits, it compares post-commit continuation logits with independent token-by-token serial histories; it checks an unrelated sentinel sequence remains present and invalid selections fail before mutation. Qwen Q4_0 passed for two prompts, and the synthetic fixture passed. The component suite passed 116 tests / 1,519 assertions. Hybrid/recurrent caches, backend failures, real concurrent slots, cancellation/streaming and end-to-end server lookahead remain untested.
+
+## Multi-round assembled greedy check
+
+`test-lookahead-rounds` combines the actual helper window/pool, sequence lease, `server_batch` multi-membership rendering, candidate selector and scoped KV commit. It compares every generated token against a separate ordinary decode context using raw greedy logits with an optional fixed logit bias. This is an executable assembly test, **not** a server endpoint, a full server sampler/grammar/penalty test, or proof of backend-invariant greedy results. It requires a local pure-attention GGUF and is not registered as an unconditional CTest.
+
+```sh
+cmake --build build-phase1 --target test-lookahead-rounds -j 2
+./build-phase1/bin/test-lookahead-rounds -m /path/to/model.gguf -p 'The capital of France is' -n 32 -c 512 -b 128 -ub 128 -t 2
+```
+
+With the documented Qwen Q4_0 file on CPU, ordinary greedy parity passed for 32 tokens over 20 rounds with 11 accepted verification tokens. A strong fixed token-100 bias passed for 32 tokens over 11 rounds with 20 accepted; a 30-token biased run stopped within an accepted path. The 1-token limit and an initial forced-EOG stop also passed. The synthetic fixture passed 32 tokens over 31 rounds with zero accepted. The component suite remained at 116 tests / 1,519 assertions. These are correctness checks, not performance benchmarks. End-to-end scheduler, real sampler/streaming, failure and cancellation safety, hybrid behavior, and GPU tests are still outstanding.
