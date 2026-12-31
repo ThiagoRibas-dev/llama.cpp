@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server-lookahead.h"
+#include "../../src/llama-ext.h"
 
 #include <cstdint>
 #include <limits>
@@ -67,4 +68,25 @@ inline server_lookahead_admission server_lookahead_preflight(
     if (!capacity.kv_available_known) return server_lookahead_admission::kv_unknown;
     if (capacity.kv_available_cells < result.batch_rows) return server_lookahead_admission::kv_capacity;
     return server_lookahead_admission::ok;
+}
+
+// Effective limits plus a physical KV snapshot. sequence_ids is the total
+// context capacity, not a count of currently leaseable IDs. Neither this nor
+// preflight reserves anything; callers must serialize use and handle failures.
+inline server_lookahead_capacity server_lookahead_context_capacity(llama_context * ctx) {
+    server_lookahead_capacity result;
+    if (!ctx) return result;
+    result.sequence_ids = llama_n_seq_max(ctx);
+    result.batch_rows = llama_n_batch(ctx);
+    result.ubatch_rows = llama_n_ubatch(ctx);
+    result.context_positions = llama_n_ctx_seq(ctx);
+    uint32_t total = 0, per_seq = 0;
+    if (llama_get_output_limits(ctx, &total, &per_seq)) {
+        result.output_rows = total;
+        result.outputs_per_sequence = per_seq;
+    }
+    uint32_t kv_total = 0, kv_free = 0;
+    result.kv_available_known = llama_get_lookahead_kv_cells(ctx, &kv_total, &kv_free);
+    if (result.kv_available_known) result.kv_available_cells = kv_free;
+    return result;
 }

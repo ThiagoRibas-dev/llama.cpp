@@ -117,9 +117,12 @@ int main() {
                 llama_kv_cache source(*target, false, target->hparams, type_k, type_v,
                         false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr,
                         [](uint32_t il) { return il == 0 ? 2 : -1; }, nullptr);
+                GGML_ASSERT(source.supports_lookahead_cell_snapshot());
                 llama_kv_cache shared(*assistant, false, assistant->hparams, type_k, type_v,
                         false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, &source, nullptr, nullptr,
                         [](int32_t il) { return il == 0 ? 2 : 1; });
+                GGML_ASSERT(!source.supports_lookahead_cell_snapshot());
+                GGML_ASSERT(!shared.supports_lookahead_cell_snapshot());
 
                 GGML_ASSERT(source.get_k_scale(2) == (type_k == GGML_TYPE_F8_E4M3 ? target->layers[2].k_cache_s : nullptr));
                 GGML_ASSERT(source.get_v_scale(2) == (type_v == GGML_TYPE_F8_E4M3 ? target->layers[2].v_cache_s : nullptr));
@@ -141,6 +144,10 @@ int main() {
 
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
                 false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv.supports_lookahead_cell_snapshot());
+        llama_kv_cache multistream(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(!multistream.supports_lookahead_cell_snapshot());
 
         // returns the first cell that takes the tokens
         auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
@@ -216,6 +223,7 @@ int main() {
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
                 false, false, true, kv_size, 2, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
         GGML_ASSERT(kv.get_size() == kv_size);
+        GGML_ASSERT(!kv.supports_lookahead_cell_snapshot());
 
         auto add = [&](llama_seq_id seq_id, llama_pos pos) {
             llama_token  token    = 0;

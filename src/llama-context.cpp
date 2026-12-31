@@ -25,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <unordered_map>
 
 //
@@ -5624,6 +5625,26 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+bool llama_get_lookahead_kv_cells(const llama_context * ctx, uint32_t * total_cells, uint32_t * free_cells) {
+    if (!ctx || !total_cells || !free_cells || total_cells == free_cells || !ctx->get_cparams().kv_unified) return false;
+    const auto * mem = ctx->get_memory();
+    if (!mem || typeid(*mem) != typeid(llama_kv_cache)) return false;
+    const auto * kv = static_cast<const llama_kv_cache *>(mem);
+    if (!kv->supports_lookahead_cell_snapshot()) return false;
+    const auto & cells = kv->get_cells(0);
+    *total_cells = cells.size();
+    *free_cells = cells.size() - cells.get_used();
+    return true;
+}
+
+bool llama_get_output_limits(const llama_context * ctx, uint32_t * total, uint32_t * per_seq) {
+    if (!ctx || !total || !per_seq || total == per_seq) return false;
+    const auto & params = ctx->get_cparams();
+    *total = params.n_outputs_max;
+    *per_seq = params.n_outputs_max_per_seq;
+    return true;
 }
 
 bool llama_uses_kv_rows(const llama_context * ctx) {

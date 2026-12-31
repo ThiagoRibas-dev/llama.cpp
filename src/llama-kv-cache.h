@@ -179,6 +179,9 @@ public:
 
     bool get_has_shift() const;
 
+    // Narrow eligibility for the lookahead physical free-cell snapshot.
+    bool supports_lookahead_cell_snapshot() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 

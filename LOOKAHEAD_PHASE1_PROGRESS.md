@@ -146,3 +146,41 @@ A stage is terminal after any failed or successful commit; resetting the owner c
 Validation on the documented Qwen Q4_0 CPU build: 10/10 selected CTests passed (sampling, the full component suite, and eight opt-in model cases); the component suite passed 124 tests / 1,574 assertions. The full no-tools build and sampling test passed. The existing speculative-rejection test and its generated-model fixture passed. An ordinary server response matched the stored baseline prefix, and an existing same-model `draft-simple` server returned the same 16 greedy tokens as the ordinary server, with 11/11 draft tokens accepted. These server checks are off-mode/linear-speculation regressions, not lookahead endpoint tests. The first speculative test attempt lacked its generated-model fixture executable; after building `test-llama-archs`, both the fixture and test passed.
 
 Lookahead remains unintegrated into the server scheduler. Streaming, cancellation, atomic KV/window/prompt/sampler commit, concurrency, hybrid models and GPU behavior remain unverified.
+
+## Capacity snapshot groundwork (post-sampler audit)
+
+- Added staging-only queries for resolved output limits and physical empty KV
+  cells, plus a helper that feeds real context limits into the existing
+  conservative lookahead preflight. The KV query accepts only an ordinary,
+  unified, single-stream `llama_kv_cache` without SWA, a shared/mirrored
+  cache, an indexer, pending stream copies, or pending shifts. Unsupported
+  memory types and configurations fail closed; failure leaves outputs intact.
+- This is a point-in-time observation, **not a reservation or proof that a
+  decode will succeed**. It is only valid on the serialized context thread;
+  intervening cache mutation can invalidate it. The context's sequence count
+  is a total capacity, not a count of free branch IDs. Correct scheduling
+  still requires exclusive ID leasing, whole-round coordination with other
+  requests, and failure handling. Model/task/sampler and lifecycle gates are
+  not supplied by this query. SWA, recurrent/hybrid and non-unified execution
+  are not enabled for lookahead.
+- The ordinary cache's `find_slot` currently uses non-contiguous allocation
+  (`find_slot(ubatch, false)`); physical empty cells give a conservative count
+  under the narrow eligibility conditions, but allocator, graph, output,
+  context or backend errors can still cause failure.
+- Tests after recovering the interrupted workspace: CPU Release build of the
+  server and lookahead tests; 10/10 selected component, sampling and Qwen
+  lookahead CTests passed, including the long prompt and grammar cases. The
+  serial test also checked real free counts after prompt evaluation, shared
+  prefix copy and release, fragmented-cell refill, a complete coupled round,
+  insufficient capacity, non-unified configuration and pending shift. The
+  `test-kv-cache` synthetic unit test passed with explicit SWA, multistream,
+  and shared-cache rejection checks. A normal HTTP completion produced 16
+  greedy tokens; its first eight matched the recorded baseline. This is an
+  ordinary-server smoke test, not a lookahead endpoint test.
+- The interruption removed the local checkout metadata/build and model from
+  the restored snapshot; the branch was recloned at pushed commit `77657217`
+  and the model redownloaded and SHA-256 verified. The temporary build tools
+  and model may again need restoring in a fresh environment.
+- **Still not implemented:** an opt-in lookahead server mode, request/model
+  eligibility, scheduler ownership and atomic round coordination, streaming
+  and stop handling, end-to-end server parity, benchmarks, and hybrid support.

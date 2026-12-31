@@ -5,6 +5,7 @@
 #include "common.h"
 #include "llama.h"
 #include "../tools/server/server-lookahead.h"
+#include "../tools/server/server-lookahead-budget.h"
 #include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-batch.h"
 
@@ -46,9 +47,75 @@ int main(int argc, char ** argv) {
     std::unique_ptr<llama_context, decltype(&llama_free)> serial(llama_init_from_model(model, serial_params), llama_free);
     if (!serial) { fprintf(stderr, "serial context initialization failed\n"); return 1; }
 
+    // Capacity reports actual physical cells, not the number of sequence
+    // memberships, and unknown configurations must leave outputs untouched.
+    uint32_t total = 77, free = 88;
+    if (llama_get_lookahead_kv_cells(nullptr, &total, &free) || total != 77 || free != 88 ||
+        llama_get_lookahead_kv_cells(coupled, &total, &total) ||
+        llama_get_output_limits(coupled, &total, &total)) {
+        fprintf(stderr, "invalid capacity query did not fail closed\n"); return 1;
+    }
+    const auto empty_cap = server_lookahead_context_capacity(coupled);
+    if (!empty_cap.kv_available_known || !empty_cap.kv_available_cells ||
+        empty_cap.sequence_ids != llama_n_seq_max(coupled) ||
+        empty_cap.batch_rows != llama_n_batch(coupled) || empty_cap.ubatch_rows != llama_n_ubatch(coupled) ||
+        empty_cap.context_positions != llama_n_ctx_seq(coupled) || empty_cap.outputs_per_sequence < J) {
+        fprintf(stderr, "unexpected empty context capacity\n"); return 1;
+    }
+    auto nonunified_params = serial_params;
+    nonunified_params.kv_unified = false;
+    std::unique_ptr<llama_context, decltype(&llama_free)> nonunified(llama_init_from_model(model, nonunified_params), llama_free);
+    if (!nonunified || server_lookahead_context_capacity(nonunified.get()).kv_available_known) {
+        fprintf(stderr, "non-unified cache should be unknown\n"); return 1;
+    }
+    nonunified.reset();
+    // Exercise holes in a real cache: non-contiguous allocation can reuse
+    // empty cells, but the count itself still is not a reservation.
+    if (prompt.size() >= 5) {
+        if (!lookahead_test_eval_prompt(serial.get(), prompt)) return 1;
+        auto * serial_memory = llama_get_memory(serial.get());
+        const auto before_holes = server_lookahead_context_capacity(serial.get());
+        if (!llama_memory_seq_rm(serial_memory, 0, 1, 2) || !llama_memory_seq_rm(serial_memory, 0, 3, 4)) return 1;
+        const auto holes = server_lookahead_context_capacity(serial.get());
+        if (!holes.kv_available_known || holes.kv_available_cells != before_holes.kv_available_cells + 2) {
+            fprintf(stderr, "fragmented-cell accounting mismatch\n"); return 1;
+        }
+        common_batch refill(serial.get());
+        refill.add(prompt.back(), (llama_pos) prompt.size(), 0, true);
+        if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, refill.get()) != 0 ||
+            server_lookahead_context_capacity(serial.get()).kv_available_cells + 1 != holes.kv_available_cells) {
+            fprintf(stderr, "fragmented cache refill failed\n"); return 1;
+        }
+        llama_memory_clear(serial_memory, true);
+    }
     if (!lookahead_test_eval_prompt(coupled, prompt)) { fprintf(stderr, "prompt evaluation failed\n"); return 1; }
     auto memory = llama_get_memory(coupled);
+    const auto prompt_cap = server_lookahead_context_capacity(coupled);
+    if (!prompt_cap.kv_available_known || prompt_cap.kv_available_cells + prompt.size() != empty_cap.kv_available_cells) {
+        fprintf(stderr, "prompt physical-cell accounting mismatch\n"); return 1;
+    }
     const llama_seq_id sentinel = W + G + 1;
+    llama_memory_seq_cp(memory, 0, sentinel, -1, -1);
+    if (server_lookahead_context_capacity(coupled).kv_available_cells != prompt_cap.kv_available_cells) {
+        fprintf(stderr, "shared prefix counted twice\n"); return 1;
+    }
+    server_lookahead_budget budget;
+    const auto cap = server_lookahead_context_capacity(coupled);
+    if (server_lookahead_preflight(n_vocab, W, J, G, (llama_pos) prompt.size(), cap, budget) != server_lookahead_admission::ok) {
+        fprintf(stderr, "model-backed preflight failed\n"); return 1;
+    }
+    auto insufficient = cap;
+    insufficient.kv_available_cells = budget.batch_rows - 1;
+    if (server_lookahead_preflight(n_vocab, W, J, G, (llama_pos) prompt.size(), insufficient, budget) != server_lookahead_admission::kv_capacity) {
+        fprintf(stderr, "insufficient snapshot was admitted\n"); return 1;
+    }
+    if (!llama_memory_seq_rm(memory, 0, -1, -1) ||
+        server_lookahead_context_capacity(coupled).kv_available_cells != prompt_cap.kv_available_cells ||
+        !llama_memory_seq_rm(memory, sentinel, -1, -1) ||
+        server_lookahead_context_capacity(coupled).kv_available_cells != empty_cap.kv_available_cells ||
+        !lookahead_test_eval_prompt(coupled, prompt)) {
+        fprintf(stderr, "shared-cell release accounting mismatch\n"); return 1;
+    }
     llama_memory_seq_cp(memory, 0, sentinel, -1, -1);
     const auto sentinel_min = llama_memory_seq_pos_min(memory, sentinel);
     const auto sentinel_max = llama_memory_seq_pos_max(memory, sentinel);
@@ -72,6 +139,10 @@ int main(int argc, char ** argv) {
     }
     combined.render(0, combined.size());
     if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, combined.view.get()) != 0) return 1;
+    const auto decoded_cap = server_lookahead_context_capacity(coupled);
+    if (!decoded_cap.kv_available_known || decoded_cap.kv_available_cells + plan.rows.size() != cap.kv_available_cells) {
+        fprintf(stderr, "round physical-cell accounting mismatch\n"); return 1;
+    }
 
     int checked = 0;
     double worst = 0.0;
@@ -271,6 +342,13 @@ int main(int argc, char ** argv) {
             std::abs((double) committed_logits[k] - serial_logits[k]) > 0.05 + 0.005 * std::abs((double) serial_logits[k])) {
             fprintf(stderr, "full committed prefix mismatch at token %d\n", k); return 1;
         }
+    }
+    // A pending KV shift is deliberately unsupported. Use the independent
+    // serial context so this does not corrupt the coupled-path fixture.
+    llama_memory_seq_add(llama_get_memory(serial.get()), 0, 0, -1, 1);
+    total = 77; free = 88;
+    if (llama_get_lookahead_kv_cells(serial.get(), &total, &free) || total != 77 || free != 88) {
+        fprintf(stderr, "pending shift was not rejected\n"); return 1;
     }
     // Simulate loss of an existing prefix cell: abort must fail closed and
     // retain the poisoned lease so the caller cannot reuse this context.

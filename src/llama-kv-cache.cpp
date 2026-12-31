@@ -1401,6 +1401,11 @@ uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
 }
 
+bool llama_kv_cache::supports_lookahead_cell_snapshot() const {
+    return n_stream == 1 && n_swa == 0 && !is_indexer && !other &&
+           v_cells_impl.use_count() == 1 && sc_info.empty() && !get_has_shift();
+}
+
 bool llama_kv_cache::get_has_shift() const {
     bool result = false;
 

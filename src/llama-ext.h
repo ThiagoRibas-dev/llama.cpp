@@ -59,6 +59,17 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
+// Snapshot of physically empty cells in an ordinary, non-SWA, unified KV
+// cache. False for unknown/unsupported memory and pending shifts. Outputs are
+// untouched on failure. Context-thread only: this is NOT a reservation and
+// cannot guarantee that a later decode succeeds.
+LLAMA_API bool llama_get_lookahead_kv_cells(
+        const struct llama_context * ctx, uint32_t * total_cells, uint32_t * free_cells);
+
+// Effective context output limits after default resolution.
+LLAMA_API bool llama_get_output_limits(
+        const struct llama_context * ctx, uint32_t * total, uint32_t * per_seq);
+
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
