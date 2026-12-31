@@ -6,6 +6,7 @@
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-lookahead.h"
+#include "../tools/server/server-lookahead-budget.h"
 #include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
@@ -2392,6 +2393,52 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_lookahead_resource_preflight(testing & t) {
+    server_lookahead_capacity cap;
+    cap.sequence_ids = 8;
+    cap.batch_rows = cap.ubatch_rows = 21;
+    cap.output_rows = 12;
+    cap.outputs_per_sequence = 4;
+    cap.context_positions = 27;
+    cap.kv_available_known = true;
+    cap.kv_available_cells = 21;
+    server_lookahead_budget b;
+    auto check = [&](const server_lookahead_capacity & c, llama_pos pos = 20) {
+        return server_lookahead_preflight(320, 5, 4, 2, pos, c, b);
+    };
+    t.assert_true("exact limits admitted", check(cap) == server_lookahead_admission::ok);
+    t.assert_true("correct sequence count", b.sequence_ids == 8);
+    t.assert_true("correct worst-case batch rows", b.batch_rows == 21);
+    t.assert_true("correct output count", b.output_rows == 12);
+    t.assert_true("correct outputs per sequence", b.outputs_per_sequence == 4);
+    t.assert_true("correct position offset", b.max_position_offset == 6);
+    auto limited = cap;
+    --limited.sequence_ids;
+    t.assert_true("sequence capacity", check(limited) == server_lookahead_admission::sequence_capacity);
+    limited = cap; --limited.batch_rows;
+    t.assert_true("batch capacity", check(limited) == server_lookahead_admission::batch_capacity);
+    limited = cap; --limited.ubatch_rows;
+    t.assert_true("whole ubatch required", check(limited) == server_lookahead_admission::batch_capacity);
+    limited = cap; --limited.output_rows;
+    t.assert_true("output capacity", check(limited) == server_lookahead_admission::output_capacity);
+    limited = cap; --limited.outputs_per_sequence;
+    t.assert_true("per-sequence outputs", check(limited) == server_lookahead_admission::output_capacity);
+    limited = cap; --limited.context_positions;
+    t.assert_true("position capacity", check(limited) == server_lookahead_admission::position_capacity);
+    t.assert_true("negative position", check(cap, -1) == server_lookahead_admission::position_capacity);
+    limited = cap; limited.context_positions = UINT64_MAX;
+    t.assert_true("position integer overflow", check(limited, INT32_MAX) == server_lookahead_admission::position_capacity);
+    limited = cap; limited.kv_available_known = false;
+    t.assert_true("unknown KV fails closed", check(limited) == server_lookahead_admission::kv_unknown);
+    limited = cap; --limited.kv_available_cells;
+    t.assert_true("insufficient KV", check(limited) == server_lookahead_admission::kv_capacity);
+    t.assert_true("invalid dimensions", server_lookahead_preflight(320, 1, 2, 2, 0, cap, b) == server_lookahead_admission::invalid_dimensions);
+    t.assert_true("payload limit", server_lookahead_preflight(33554432, 1, 3, 1, 0, cap, b) == server_lookahead_admission::payload_limit);
+    server_lookahead_capacity small{3, 4, 4, 4, 3, 3, true, 4};
+    t.assert_true("width-one boundary", server_lookahead_preflight(320, 1, 3, 1, 0, small, b) == server_lookahead_admission::ok);
+    t.assert_true("width-one offset", b.max_position_offset == 2);
+}
+
 static void test_lookahead_sequence_lease(testing & t) {
     auto invalid = [](int slots, uint32_t capacity, int width, int max_ngrams) {
         try { server_lookahead_sequences lease(slots, capacity, width, max_ngrams); }
@@ -2657,6 +2704,7 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("lookahead_resource_preflight",    test_lookahead_resource_preflight);
     t.test("lookahead_sequence_lease",         test_lookahead_sequence_lease);
     t.test("server_sequence_capacity",         test_server_sequence_capacity);
     t.test("server_batch_memberships",         test_server_batch_memberships);

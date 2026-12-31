@@ -81,3 +81,9 @@ cmake --build build-phase1 --target test-lookahead-rounds -j 2
 ```
 
 With the documented Qwen Q4_0 file on CPU, ordinary greedy parity passed for 32 tokens over 20 rounds with 11 accepted verification tokens. A strong fixed token-100 bias passed for 32 tokens over 11 rounds with 20 accepted; a 30-token biased run stopped within an accepted path. The 1-token limit and an initial forced-EOG stop also passed. The synthetic fixture passed 32 tokens over 31 rounds with zero accepted. The component suite remained at 116 tests / 1,519 assertions. These are correctness checks, not performance benchmarks. End-to-end scheduler, real sampler/streaming, failure and cancellation safety, hybrid behavior, and GPU tests are still outstanding.
+
+## Conservative round-resource preflight
+
+`server-lookahead-budget.h` calculates worst-case sequence IDs, input rows, logits rows, per-sequence outputs, maximum position offset, and estimated helper payload for the reference round. Its preflight rejects invalid dimensions or insufficient sequence, batch, ubatch, output, context, or KV capacity. It requires an explicitly known available-KV-cell count and fails closed when that count is unknown. Its output-capacity inputs must be resolved effective limits rather than raw zero/default API values. Tests cover exact boundaries and each rejection path.
+
+This pure helper is not connected to server startup or scheduling. The current public memory API does not expose an obvious general free-KV-cell getter; a future integration must establish a reliable, conservative source or a safe transactional fallback. Preflight does not by itself gate model type, sampling, slot ownership, KV fragmentation, allocator overhead or concurrency. The full component suite passed 117 tests / 1,539 assertions. The Qwen assembled greedy comparison also passed 24 tokens with six accepted.
