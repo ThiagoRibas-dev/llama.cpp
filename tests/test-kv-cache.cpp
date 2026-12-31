@@ -208,6 +208,15 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+
+        // Force non-contiguous allocation: no untouched free tail remains.
+        kv.clear(false);
+        GGML_ASSERT(add(0, 0, 32) == 0);
+        GGML_ASSERT(kv.get_cells(0).get_used() == 32);
+        for (int pos : { 2, 9, 16, 23 }) GGML_ASSERT(kv.seq_rm(0, pos, pos + 1));
+        GGML_ASSERT(kv.get_cells(0).get_used() == 28);
+        GGML_ASSERT(add(0, 32, 4) == 2);
+        GGML_ASSERT(kv.get_cells(0).get_used() == 32);
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they

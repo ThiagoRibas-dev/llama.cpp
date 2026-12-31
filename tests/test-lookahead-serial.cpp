@@ -23,7 +23,7 @@ int main(int argc, char ** argv) {
     params.n_parallel = 1;
     params.n_seq_capacity = W + G + 2; // one extra sentinel sequence
     params.kv_unified = true;
-    params.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, J + 1);
+    params.n_outputs_max_per_seq = 1; // CPU logits need no backend sampler output limit
     llama_backend_init();
     auto init = common_init_from_params(params);
     llama_model * model = init->model();
@@ -50,22 +50,26 @@ int main(int argc, char ** argv) {
     // Capacity reports actual physical cells, not the number of sequence
     // memberships, and unknown configurations must leave outputs untouched.
     uint32_t total = 77, free = 88;
-    if (llama_get_lookahead_kv_cells(nullptr, &total, &free) || total != 77 || free != 88 ||
+    bool present = true;
+    if (llama_get_backend_sampler_presence(nullptr, &present) || !present ||
+        llama_get_backend_sampler_presence(coupled, nullptr) ||
+        llama_get_lookahead_kv_cells(nullptr, &total, &free) || total != 77 || free != 88 ||
         llama_get_lookahead_kv_cells(coupled, &total, &total) ||
         llama_get_output_limits(coupled, &total, &total)) {
         fprintf(stderr, "invalid capacity query did not fail closed\n"); return 1;
     }
-    const auto empty_cap = server_lookahead_context_capacity(coupled);
+    const auto empty_cap = server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled));
     if (!empty_cap.kv_available_known || !empty_cap.kv_available_cells ||
         empty_cap.sequence_ids != llama_n_seq_max(coupled) ||
         empty_cap.batch_rows != llama_n_batch(coupled) || empty_cap.ubatch_rows != llama_n_ubatch(coupled) ||
-        empty_cap.context_positions != llama_n_ctx_seq(coupled) || empty_cap.outputs_per_sequence < J) {
+        empty_cap.context_positions != llama_n_ctx_seq(coupled) || empty_cap.outputs_per_sequence != 1 ||
+        empty_cap.per_seq_outputs_limited) {
         fprintf(stderr, "unexpected empty context capacity\n"); return 1;
     }
     auto nonunified_params = serial_params;
     nonunified_params.kv_unified = false;
     std::unique_ptr<llama_context, decltype(&llama_free)> nonunified(llama_init_from_model(model, nonunified_params), llama_free);
-    if (!nonunified || server_lookahead_context_capacity(nonunified.get()).kv_available_known) {
+    if (!nonunified || server_lookahead_context_capacity(nonunified.get(), llama_n_ctx_seq(nonunified.get())).kv_available_known) {
         fprintf(stderr, "non-unified cache should be unknown\n"); return 1;
     }
     nonunified.reset();
@@ -74,35 +78,51 @@ int main(int argc, char ** argv) {
     if (prompt.size() >= 5) {
         if (!lookahead_test_eval_prompt(serial.get(), prompt)) return 1;
         auto * serial_memory = llama_get_memory(serial.get());
-        const auto before_holes = server_lookahead_context_capacity(serial.get());
+        const auto before_holes = server_lookahead_context_capacity(serial.get(), llama_n_ctx_seq(serial.get()));
         if (!llama_memory_seq_rm(serial_memory, 0, 1, 2) || !llama_memory_seq_rm(serial_memory, 0, 3, 4)) return 1;
-        const auto holes = server_lookahead_context_capacity(serial.get());
+        const auto holes = server_lookahead_context_capacity(serial.get(), llama_n_ctx_seq(serial.get()));
         if (!holes.kv_available_known || holes.kv_available_cells != before_holes.kv_available_cells + 2) {
             fprintf(stderr, "fragmented-cell accounting mismatch\n"); return 1;
         }
         common_batch refill(serial.get());
         refill.add(prompt.back(), (llama_pos) prompt.size(), 0, true);
         if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, refill.get()) != 0 ||
-            server_lookahead_context_capacity(serial.get()).kv_available_cells + 1 != holes.kv_available_cells) {
+            server_lookahead_context_capacity(serial.get(), llama_n_ctx_seq(serial.get())).kv_available_cells + 1 != holes.kv_available_cells) {
             fprintf(stderr, "fragmented cache refill failed\n"); return 1;
         }
         llama_memory_clear(serial_memory, true);
     }
     if (!lookahead_test_eval_prompt(coupled, prompt)) { fprintf(stderr, "prompt evaluation failed\n"); return 1; }
     auto memory = llama_get_memory(coupled);
-    const auto prompt_cap = server_lookahead_context_capacity(coupled);
+    const auto prompt_cap = server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled));
     if (!prompt_cap.kv_available_known || prompt_cap.kv_available_cells + prompt.size() != empty_cap.kv_available_cells) {
         fprintf(stderr, "prompt physical-cell accounting mismatch\n"); return 1;
     }
     const llama_seq_id sentinel = W + G + 1;
     llama_memory_seq_cp(memory, 0, sentinel, -1, -1);
-    if (server_lookahead_context_capacity(coupled).kv_available_cells != prompt_cap.kv_available_cells) {
+    if (server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled)).kv_available_cells != prompt_cap.kv_available_cells) {
         fprintf(stderr, "shared prefix counted twice\n"); return 1;
     }
     server_lookahead_budget budget;
-    const auto cap = server_lookahead_context_capacity(coupled);
+    const auto cap = server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled));
     if (server_lookahead_preflight(n_vocab, W, J, G, (llama_pos) prompt.size(), cap, budget) != server_lookahead_admission::ok) {
         fprintf(stderr, "model-backed preflight failed\n"); return 1;
+    }
+    // An attached backend sampler makes the configured per-sequence limit
+    // binding, even if its ID is unrelated to this round. Detach it before
+    // exercising the CPU-logits coupled decoder.
+    auto * backend = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(backend, llama_sampler_init_greedy());
+    if (!llama_set_sampler(coupled, sentinel, backend)) { fprintf(stderr, "backend sampler attach failed\n"); return 1; }
+    const auto limited_cap = server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled));
+    if (!limited_cap.per_seq_outputs_limited || server_lookahead_preflight(n_vocab, W, J, G,
+            (llama_pos) prompt.size(), limited_cap, budget) != server_lookahead_admission::output_capacity ||
+            !llama_set_sampler(coupled, sentinel, nullptr)) {
+        fprintf(stderr, "attached backend sampler limit was bypassed\n"); return 1;
+    }
+    llama_sampler_free(backend);
+    if (server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled)).per_seq_outputs_limited) {
+        fprintf(stderr, "detached sampler still limits CPU logits\n"); return 1;
     }
     auto insufficient = cap;
     insufficient.kv_available_cells = budget.batch_rows - 1;
@@ -110,9 +130,9 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "insufficient snapshot was admitted\n"); return 1;
     }
     if (!llama_memory_seq_rm(memory, 0, -1, -1) ||
-        server_lookahead_context_capacity(coupled).kv_available_cells != prompt_cap.kv_available_cells ||
+        server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled)).kv_available_cells != prompt_cap.kv_available_cells ||
         !llama_memory_seq_rm(memory, sentinel, -1, -1) ||
-        server_lookahead_context_capacity(coupled).kv_available_cells != empty_cap.kv_available_cells ||
+        server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled)).kv_available_cells != empty_cap.kv_available_cells ||
         !lookahead_test_eval_prompt(coupled, prompt)) {
         fprintf(stderr, "shared-cell release accounting mismatch\n"); return 1;
     }
@@ -139,7 +159,7 @@ int main(int argc, char ** argv) {
     }
     combined.render(0, combined.size());
     if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, combined.view.get()) != 0) return 1;
-    const auto decoded_cap = server_lookahead_context_capacity(coupled);
+    const auto decoded_cap = server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled));
     if (!decoded_cap.kv_available_known || decoded_cap.kv_available_cells + plan.rows.size() != cap.kv_available_cells) {
         fprintf(stderr, "round physical-cell accounting mismatch\n"); return 1;
     }

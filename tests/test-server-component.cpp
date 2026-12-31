@@ -2425,6 +2425,16 @@ static void test_lookahead_resource_preflight(testing & t) {
     t.assert_true("output capacity", check(limited) == server_lookahead_admission::output_capacity);
     limited = cap; --limited.outputs_per_sequence;
     t.assert_true("per-sequence outputs", check(limited) == server_lookahead_admission::output_capacity);
+    limited.per_seq_outputs_limited = false;
+    t.assert_true("CPU logits do not use backend sampler limit", check(limited) == server_lookahead_admission::ok);
+    limited.output_rows = 0;
+    t.assert_true("CPU logits still need total outputs", check(limited) == server_lookahead_admission::output_capacity);
+    t.assert_equal("slot limit takes priority", (uint64_t) 32, server_lookahead_position_limit(32, 512, 256));
+    t.assert_equal("training limit takes priority", (uint64_t) 256, server_lookahead_position_limit(512, 512, 256));
+    t.assert_equal("context limit takes priority", (uint64_t) 128, server_lookahead_position_limit(512, 128, 256));
+    t.assert_equal("missing slot fails closed", (uint64_t) 0, server_lookahead_position_limit(0, 512, 256));
+    t.assert_equal("negative slot fails closed", (uint64_t) 0, server_lookahead_position_limit(-1, 512, 256));
+    t.assert_equal("missing model limit fails closed", (uint64_t) 0, server_lookahead_position_limit(512, 512, 0));
     limited = cap; --limited.context_positions;
     t.assert_true("position capacity", check(limited) == server_lookahead_admission::position_capacity);
     t.assert_true("negative position", check(cap, -1) == server_lookahead_admission::position_capacity);

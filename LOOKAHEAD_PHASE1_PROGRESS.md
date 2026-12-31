@@ -199,3 +199,26 @@ Lookahead remains unintegrated into the server scheduler. Streaming, cancellatio
   five internal sequences, with and without fit; a direct invalid-output
   context; and batch/sequence-limit rejection. CPU Qwen build and 12/12
   selected CTests passed. No lookahead endpoint has been enabled.
+
+## Capacity-audit fix, batch 2: slot and sampler limits
+
+- Capacity collection now requires the target slot's effective position limit;
+  it clamps against that limit, the context limit and training context, and
+  fails closed on unknown/invalid limits. A real Qwen server-context test
+  covers a 32-position slot inside a 512-position context and both boundary
+  sides. This is still not an endpoint or stop/shift lifecycle test.
+- A context-thread sampler-presence snapshot distinguishes CPU-logits rounds
+  from contexts with attached backend samplers. CPU-logits preflight no
+  longer rejects solely on the backend per-sequence output limit. If any
+  backend sampler is attached, or sampler state is unknown, the conservative
+  per-sequence check remains. This snapshot is not a sampler compatibility
+  gate and must not be invalidated by intervening attachment changes.
+- Added full-cache fragmented-hole allocation coverage, invalid sampler query,
+  attached/detached sampler tests, pure slot/context/training limit tests,
+  and a model-backed CPU-logits coupled-round check with per-sequence limit
+  one. Selected CPU regressions: 12/12 CTests passed. A no-tools build of the
+  `test-sampling` target and its test passed; the ordinary Qwen HTTP smoke test
+  returned 16 tokens with the first eight matching the saved baseline.
+- Snapshots remain non-reserving. Server scheduler orchestration, exclusive ID
+  leases at the integration site, request/stop/stream gates, lookahead HTTP
+  parity, hybrid support and performance evidence remain outstanding.

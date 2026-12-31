@@ -2263,6 +2263,10 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+bool llama_context::has_backend_samplers() const {
+    return !sampling.samplers.empty();
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
@@ -5642,6 +5646,12 @@ bool llama_get_lookahead_kv_cells(const llama_context * ctx, uint32_t * total_ce
     const auto & cells = kv->get_cells(0);
     *total_cells = cells.size();
     *free_cells = cells.size() - cells.get_used();
+    return true;
+}
+
+bool llama_get_backend_sampler_presence(const llama_context * ctx, bool * present) {
+    if (!ctx || !present) return false;
+    *present = ctx->has_backend_samplers();
     return true;
 }
 

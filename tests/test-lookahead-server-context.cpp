@@ -5,6 +5,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-cparams.h"
 #include "../tools/server/server-context.h"
+#include "../tools/server/server-lookahead-budget.h"
 
 #include <cstdio>
 
@@ -16,6 +17,7 @@ int main(int argc, char ** argv) {
     params.n_parallel = 1;
     params.n_seq_capacity = 5;
     params.kv_unified = true;
+    params.kv_unified_per_slot = 32;
     params.speculative.types.clear();
 
     // Exercise fitting too: it creates contexts before the final server one.
@@ -28,6 +30,15 @@ int main(int argc, char ** argv) {
         uint32_t total = 0, per_seq = 0;
         if (!ctx || llama_n_seq_max(ctx) != 5 || !llama_get_output_limits(ctx, &total, &per_seq) || total < 5) {
             fprintf(stderr, "incorrect server resource limits (fit=%d)\n", fit); return 1;
+        }
+        const auto meta = server.get_meta();
+        const auto cap = server_lookahead_context_capacity(ctx, meta.slot_n_ctx);
+        server_lookahead_budget budget;
+        if (meta.slot_n_ctx != 32 || cap.context_positions != 32 || cap.per_seq_outputs_limited ||
+            server_lookahead_preflight(meta.model_vocab_n_tokens, 1, 3, 1, 29, cap, budget) != server_lookahead_admission::ok ||
+            server_lookahead_preflight(meta.model_vocab_n_tokens, 1, 3, 1, 30, cap, budget) != server_lookahead_admission::position_capacity ||
+            server_lookahead_context_capacity(ctx, 0).context_positions != 0) {
+            fprintf(stderr, "slot-limited server preflight failed (fit=%d)\n", fit); return 1;
         }
         // A direct API caller with an inconsistent explicit output limit gets
         // a clean initialization error, not GGML_ASSERT/process termination.
