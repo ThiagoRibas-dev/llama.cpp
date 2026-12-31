@@ -1,5 +1,6 @@
 #include "testing.h"
 #include "test-server-lookahead-oracle.h"
+#include "lookahead-test-memory.h"
 
 #include "../tools/server/server-batch.h"
 #include "../tools/server/server-chat.h"
@@ -2428,6 +2429,8 @@ static void test_lookahead_resource_preflight(testing & t) {
     t.assert_true("negative position", check(cap, -1) == server_lookahead_admission::position_capacity);
     limited = cap; limited.context_positions = UINT64_MAX;
     t.assert_true("position integer overflow", check(limited, INT32_MAX) == server_lookahead_admission::position_capacity);
+    t.assert_true("maximum position rejected", check(limited, INT32_MAX - 6) == server_lookahead_admission::position_capacity);
+    t.assert_true("last representable exclusive end", check(limited, INT32_MAX - 7) == server_lookahead_admission::ok);
     limited = cap; limited.kv_available_known = false;
     t.assert_true("unknown KV fails closed", check(limited) == server_lookahead_admission::kv_unknown);
     limited = cap; --limited.kv_available_cells;
@@ -2455,8 +2458,72 @@ static void test_lookahead_sequence_lease(testing & t) {
     t.assert_true("reject null memory", !lease.acquire(nullptr));
     t.assert_true("idle remains idle", !lease.active());
     t.assert_true("release idle", lease.release());
+    t.assert_true("abort idle", lease.abort());
     t.assert_true("idle commit rejected", !lease.commit(3, 1, 2));
     t.assert_true("rejection does not poison", !lease.poisoned());
+}
+
+static void test_lookahead_rollback_failures(testing & t) {
+    auto make_memory = [] {
+        lookahead_test_memory m;
+        m.positions[0] = {0, 1, 2, 3};
+        m.positions[5] = {0, 1, 2, 3}; // unrelated sentinel
+        return m;
+    };
+    t.test("abort after rejected commit", [&](testing & t) {
+        auto m = make_memory();
+        server_lookahead_sequences lease(1, 6, 2, 2);
+        t.assert_true("acquire", lease.acquire(&m));
+        m.positions[0].insert(4);
+        m.positions[3].insert(4);
+        t.assert_true("reject wrong branch", !lease.commit(lease.ids()[1], 4, 5));
+        t.assert_true("release cannot masquerade as rollback", !lease.release() && lease.active() && !lease.poisoned());
+        t.assert_true("abort", lease.abort() && !lease.active() && !lease.poisoned());
+        t.assert_true("owner and sentinel restored", m.positions[0] == std::set<llama_pos>({0, 1, 2, 3}) && m.positions[5] == m.positions[0]);
+        t.assert_true("temporary IDs cleared", m.seq_pos_max(1) == -1 && m.seq_pos_max(2) == -1 && m.seq_pos_max(3) == -1 && m.seq_pos_max(4) == -1);
+    });
+    t.test("owner rollback failure quarantines", [&](testing & t) {
+        auto m = make_memory();
+        server_lookahead_sequences lease(1, 6, 2, 2);
+        t.assert_true("acquire", lease.acquire(&m));
+        m.positions[0].insert(4);
+        m.fail_remove = 0;
+        t.assert_true("failed abort", !lease.abort());
+        t.assert_true("poison and retain", lease.poisoned() && lease.active());
+        t.assert_true("cannot release or reacquire", !lease.release() && !lease.acquire(&m));
+        t.assert_true("sentinel unaffected", m.seq_pos_max(5) == 3);
+    });
+    t.test("temporary cleanup failure quarantines", [&](testing & t) {
+        auto m = make_memory();
+        server_lookahead_sequences lease(1, 6, 2, 2);
+        t.assert_true("acquire", lease.acquire(&m));
+        m.positions[0].insert(4);
+        m.fail_remove = 2;
+        t.assert_true("failed abort", !lease.abort());
+        t.assert_true("owner rewound", m.seq_pos_max(0) == 3);
+        t.assert_true("dirty lease retained", lease.poisoned() && lease.active() && m.seq_pos_max(2) == 3);
+    });
+    t.test("partial copy exception quarantines", [&](testing & t) {
+        auto m = make_memory();
+        m.throw_copy_destination = 2;
+        server_lookahead_sequences lease(1, 6, 2, 2);
+        t.assert_true("acquire fails", !lease.acquire(&m));
+        t.assert_true("poison survives cleaned lease", lease.poisoned() && !lease.active() && !lease.release() && !lease.acquire(&m));
+        t.assert_true("temporary IDs cleared", m.seq_pos_max(1) == -1 && m.seq_pos_max(2) == -1);
+        t.assert_true("owner and sentinel unchanged", m.seq_pos_max(0) == 3 && m.seq_pos_max(5) == 3);
+    });
+    t.test("commit copy exception quarantines", [&](testing & t) {
+        auto m = make_memory();
+        server_lookahead_sequences lease(1, 6, 2, 2);
+        t.assert_true("acquire", lease.acquire(&m));
+        m.positions[0].insert(4);
+        m.positions[3].insert(4);
+        m.positions[3].insert(5);
+        m.throw_copy_destination = 0;
+        t.assert_true("commit fails", !lease.commit(3, 4, 6));
+        t.assert_true("poison and retain", lease.poisoned() && lease.active() && !lease.abort());
+        t.assert_true("sentinel unaffected", m.seq_pos_max(5) == 3);
+    });
 }
 
 static void test_server_sequence_capacity(testing & t) {
@@ -2681,14 +2748,14 @@ static void test_server_lookahead_reference(testing & t) {
         t.assert_true("bad sample", fails([&] { state.advance({10, 11, 12, 13, 320}, true); }));
         t.assert_true("invalid sample leaves window unchanged", state.window()[0] == std::vector<llama_token>({100, 101, 102, 103, 104}));
         t.assert_true("position overflow", fails([&] { state.plan(100, INT32_MAX, {0, 1, 2, 3, 4, 5, 6, 7}); }));
-        auto last = state.plan(100, INT32_MAX - 6, {0, 1, 2, 3, 4, 5, 6, 7});
-        t.assert_equal("last representable position", (llama_pos) INT32_MAX, last.rows.back().pos);
-        t.assert_true("position after last", fails([&] { state.plan(100, INT32_MAX - 5, {0, 1, 2, 3, 4, 5, 6, 7}); }));
+        auto last = state.plan(100, INT32_MAX - 7, {0, 1, 2, 3, 4, 5, 6, 7});
+        t.assert_equal("last removable position", (llama_pos) INT32_MAX - 1, last.rows.back().pos);
+        t.assert_true("unrepresentable exclusive end", fails([&] { state.plan(100, INT32_MAX - 6, {0, 1, 2, 3, 4, 5, 6, 7}); }));
         server_lookahead_reference narrow(320, 1, 3, 1);
         narrow.advance({100}, true);
-        auto narrow_last = narrow.plan(100, INT32_MAX - 2, {0, 1, 2});
-        t.assert_equal("narrow candidate boundary", (llama_pos) INT32_MAX, narrow_last.rows[2].pos);
-        t.assert_true("narrow candidate overflow", fails([&] { narrow.plan(100, INT32_MAX - 1, {0, 1, 2}); }));
+        auto narrow_last = narrow.plan(100, INT32_MAX - 3, {0, 1, 2});
+        t.assert_equal("narrow candidate boundary", (llama_pos) INT32_MAX - 1, narrow_last.rows[2].pos);
+        t.assert_true("narrow candidate exclusive end", fails([&] { narrow.plan(100, INT32_MAX - 2, {0, 1, 2}); }));
     });
 }
 
@@ -2706,6 +2773,7 @@ int main(int argc, char ** argv) {
 
     t.test("lookahead_resource_preflight",    test_lookahead_resource_preflight);
     t.test("lookahead_sequence_lease",         test_lookahead_sequence_lease);
+    t.test("lookahead_rollback_failures",      test_lookahead_rollback_failures);
     t.test("server_sequence_capacity",         test_server_sequence_capacity);
     t.test("server_batch_memberships",         test_server_batch_memberships);
     t.test("server_lookahead_reference",       test_server_lookahead_reference);

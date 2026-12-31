@@ -61,7 +61,7 @@ inline server_lookahead_admission server_lookahead_preflight(
     if (capacity.sequence_ids < result.sequence_ids) return server_lookahead_admission::sequence_capacity;
     if (capacity.batch_rows < result.batch_rows || capacity.ubatch_rows < result.batch_rows) return server_lookahead_admission::batch_capacity;
     if (capacity.output_rows < result.output_rows || capacity.outputs_per_sequence < result.outputs_per_sequence) return server_lookahead_admission::output_capacity;
-    if (round_start < 0 || (uint64_t) round_start + result.max_position_offset > (uint64_t) std::numeric_limits<llama_pos>::max() ||
+    if (round_start < 0 || (uint64_t) round_start + result.max_position_offset >= (uint64_t) std::numeric_limits<llama_pos>::max() ||
         (uint64_t) round_start + result.max_position_offset >= capacity.context_positions) return server_lookahead_admission::position_capacity;
     // One new cell per input row is a conservative upper bound for this round.
     if (!capacity.kv_available_known) return server_lookahead_admission::kv_unknown;

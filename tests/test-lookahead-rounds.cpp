@@ -1,6 +1,7 @@
 // Optional model-backed assembly test. It is not a server HTTP or sampler test.
 // Run pure greedy logits (plus optional fixed logit bias) on a small reference
 // window and compare every token to an independent ordinary decoding context.
+#include "lookahead-test-utils.h"
 #include "arg.h"
 #include "common.h"
 #include "llama.h"
@@ -64,10 +65,9 @@ int main(int argc, char ** argv) {
     serial_params.n_seq_max = 1;
     std::unique_ptr<llama_context, decltype(&llama_free)> serial(llama_init_from_model(model, serial_params), llama_free);
     if (!serial) { fprintf(stderr, "ordinary context initialization failed\n"); return 1; }
-    auto batch_target = common_batch_get_one(target, prompt);
-    auto batch_serial = common_batch_get_one(serial.get(), prompt);
-    if (llama_process(target, LLAMA_PROCESS_TYPE_DECODE, batch_target.get()) != 0 ||
-        llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, batch_serial.get()) != 0) return 1;
+    if (!lookahead_test_eval_prompt(target, prompt) || !lookahead_test_eval_prompt(serial.get(), prompt)) {
+        fprintf(stderr, "prompt evaluation failed\n"); return 1;
+    }
     llama_token pending = greedy(target, -1, bias);
     if (pending == LLAMA_TOKEN_NULL || pending != greedy(serial.get(), -1, bias)) {
         fprintf(stderr, "initial prompt greedy mismatch\n"); return 1;

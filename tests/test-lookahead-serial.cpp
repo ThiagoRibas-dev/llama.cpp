@@ -1,5 +1,6 @@
 // Optional model-backed test: compare each Jacobi/verification output row to
 // a separate serial causal history. This is not a llama-server integration test.
+#include "lookahead-test-utils.h"
 #include "arg.h"
 #include "common.h"
 #include "llama.h"
@@ -45,16 +46,16 @@ int main(int argc, char ** argv) {
     std::unique_ptr<llama_context, decltype(&llama_free)> serial(llama_init_from_model(model, serial_params), llama_free);
     if (!serial) { fprintf(stderr, "serial context initialization failed\n"); return 1; }
 
-    auto prompt_batch = common_batch_get_one(coupled, prompt);
-    if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, prompt_batch.get()) != 0) return 1;
+    if (!lookahead_test_eval_prompt(coupled, prompt)) { fprintf(stderr, "prompt evaluation failed\n"); return 1; }
     auto memory = llama_get_memory(coupled);
     const llama_seq_id sentinel = W + G + 1;
     llama_memory_seq_cp(memory, 0, sentinel, -1, -1);
     const auto sentinel_min = llama_memory_seq_pos_min(memory, sentinel);
     const auto sentinel_max = llama_memory_seq_pos_max(memory, sentinel);
     server_lookahead_sequences lease(1, llama_n_seq_max(coupled), W, G);
-    if (!lease.acquire(memory) || !lease.active() || lease.acquire(memory)) {
-        fprintf(stderr, "could not exclusively acquire lookahead sequences\n"); return 1;
+    if (!lease.acquire(memory) || !lease.active() || lease.acquire(memory) ||
+        !lease.abort() || lease.active() || !lease.abort() || !lease.acquire(memory)) {
+        fprintf(stderr, "could not acquire/abort lookahead sequences before decode\n"); return 1;
     }
 
     server_lookahead_reference state(n_vocab, W, J, G);
@@ -129,11 +130,22 @@ int main(int argc, char ** argv) {
         }
         ++checked;
     }
+    // Reproduce a rejected commit after the root was decoded. Plain release
+    // must not claim rollback; abort must restore the pre-round owner prefix.
+    if (lease.commit(lease.ids()[1], (llama_pos) prompt.size(), (llama_pos) prompt.size() + 1) ||
+        lease.release() || !lease.active() || lease.poisoned() || !lease.abort() || lease.active() ||
+        llama_memory_seq_pos_min(memory, 0) != sentinel_min || llama_memory_seq_pos_max(memory, 0) != sentinel_max ||
+        llama_memory_seq_pos_min(memory, sentinel) != sentinel_min || llama_memory_seq_pos_max(memory, sentinel) != sentinel_max) {
+        fprintf(stderr, "rejected round was not safely rolled back\n"); return 1;
+    }
+    // Replay the same round, then explicitly commit its root to continue the
+    // existing cleanup and selected-path fixtures.
+    if (!lease.acquire(memory) || llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, combined.view.get()) != 0 ||
+        !lease.commit(0, (llama_pos) prompt.size(), (llama_pos) prompt.size() + 1) || lease.active() || !lease.release()) {
+        fprintf(stderr, "round replay after rollback failed\n"); return 1;
+    }
     const auto owner_min = llama_memory_seq_pos_min(memory, 0);
     const auto owner_max = llama_memory_seq_pos_max(memory, 0);
-    if (!lease.release() || lease.active() || !lease.release()) {
-        fprintf(stderr, "lookahead sequence release failed\n"); return 1;
-    }
     for (size_t i = 1; i < lease.ids().size(); ++i) {
         if (llama_memory_seq_pos_min(memory, lease.ids()[i]) != -1 || llama_memory_seq_pos_max(memory, lease.ids()[i]) != -1) {
             fprintf(stderr, "lookahead sequence not cleared\n"); return 1;
@@ -259,6 +271,12 @@ int main(int argc, char ** argv) {
             std::abs((double) committed_logits[k] - serial_logits[k]) > 0.05 + 0.005 * std::abs((double) serial_logits[k])) {
             fprintf(stderr, "full committed prefix mismatch at token %d\n", k); return 1;
         }
+    }
+    // Simulate loss of an existing prefix cell: abort must fail closed and
+    // retain the poisoned lease so the caller cannot reuse this context.
+    if (!lease.acquire(memory) || !llama_memory_seq_rm(memory, 0, 0, 1) || lease.abort() ||
+        !lease.poisoned() || !lease.active() || lease.release() || lease.acquire(memory)) {
+        fprintf(stderr, "unrecoverable prefix loss was not quarantined\n"); return 1;
     }
     printf("serial oracle passed: %d output rows, %zu candidates, max absolute logit difference %.8g\n", checked, plan.candidates.size(), worst);
     const int expected_outputs = 1 + (J - 1) * (int) plan.candidates.size() + W;

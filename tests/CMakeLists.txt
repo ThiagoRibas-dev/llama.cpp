@@ -192,12 +192,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-    target_link_libraries(test-chat PRIVATE server-context)
-    llama_build_and_test(test-server-component.cpp  LABEL behavior)
-    target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-    target_link_libraries(test-server-component PRIVATE server-context)
+    if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
+        llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+        target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+        target_link_libraries(test-chat PRIVATE server-context)
+        llama_build_and_test(test-server-component.cpp  LABEL behavior)
+        target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+        target_link_libraries(test-server-component PRIVATE server-context)
+    endif()
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -421,12 +423,15 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
 
-# libmtmd
-llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
-
-llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
-
-llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
+# mtmd is added after tests/ by the top-level build; gate by build options
+# rather than TARGET mtmd. The standalone build works without tools/.
+set(LLAMA_TESTS_HAVE_MTMD OFF)
+if ((LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN) OR (LLAMA_BUILD_MTMD AND NOT LLAMA_BUILD_TOOLS))
+    set(LLAMA_TESTS_HAVE_MTMD ON)
+    llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
+    llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+    llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
+endif()
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -467,7 +472,28 @@ if (TARGET gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
-# Optional model-backed serial mask check; pass a compatible local GGUF with -m.
-llama_build(test-lookahead-serial.cpp LINK llama-common mtmd)
-# Optional model-backed multi-round greedy parity check; requires a local GGUF.
-llama_build(test-lookahead-rounds.cpp LINK llama-common mtmd)
+# No model is downloaded automatically.
+set(LLAMA_LOOKAHEAD_TEST_MODEL "" CACHE FILEPATH "Local GGUF for optional lookahead CTests")
+if (LLAMA_TESTS_HAVE_MTMD)
+    llama_build(test-lookahead-serial.cpp LINK llama-common mtmd)
+    llama_build(test-lookahead-rounds.cpp LINK llama-common mtmd)
+    if (LLAMA_LOOKAHEAD_TEST_MODEL)
+        if (NOT EXISTS "${LLAMA_LOOKAHEAD_TEST_MODEL}")
+            message(FATAL_ERROR "LLAMA_LOOKAHEAD_TEST_MODEL does not exist")
+        endif()
+        llama_test(test-lookahead-serial NAME lookahead-model-serial LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -c 512 -b 128 -ub 128 -t 2)
+        llama_test(test-lookahead-rounds NAME lookahead-model-rounds LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 32 -c 512 -b 128 -ub 128 -t 2)
+        llama_test(test-lookahead-rounds NAME lookahead-model-rounds-accepted LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 30 -c 512 -b 128 -ub 128 -t 2 -l 100+1000)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        add_test(NAME lookahead-model-long-prompt
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-lookahead-long-prompt.py
+                --rounds $<TARGET_FILE:test-lookahead-rounds> --serial $<TARGET_FILE:test-lookahead-serial>
+                --model "${LLAMA_LOOKAHEAD_TEST_MODEL}")
+        set_property(TEST lookahead-model-long-prompt PROPERTY LABELS behavior)
+    endif()
+elseif (LLAMA_LOOKAHEAD_TEST_MODEL)
+    message(FATAL_ERROR "LLAMA_LOOKAHEAD_TEST_MODEL requires a tools or standalone mtmd build")
+endif()

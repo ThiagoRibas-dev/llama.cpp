@@ -77,7 +77,7 @@ public:
     server_lookahead_plan plan(llama_token root, llama_pos pos, const std::vector<llama_seq_id> & seq_ids) const {
         check_token(root);
         const int64_t max_offset = std::max<int64_t>(ngram_size - 1, (int64_t) width + ngram_size - 3);
-        if (pos < 0 || (int64_t) pos + max_offset > std::numeric_limits<llama_pos>::max() ||
+        if (pos < 0 || (int64_t) pos + max_offset >= std::numeric_limits<llama_pos>::max() ||
                 seq_ids.size() != (size_t) 1 + width + max_ngrams) {
             throw std::invalid_argument("invalid lookahead position or sequence ids");
         }
