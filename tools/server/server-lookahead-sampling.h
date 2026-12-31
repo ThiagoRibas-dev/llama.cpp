@@ -2,6 +2,7 @@
 
 #include "sampling.h"
 
+#include <array>
 #include <chrono>
 #include <stdexcept>
 
@@ -34,6 +35,7 @@ inline bool server_lookahead_sampling_is_greedy(const common_params_sampling & p
 // Backend sampling is unsupported; commit replaces the live sampler pointer.
 class server_lookahead_sampling {
 public:
+    static constexpr size_t target_capacity = 32; // reference n-gram depth limit
     explicit server_lookahead_sampling(common_sampler_ptr & live, const common_params_sampling & params) :
             live_(live), original_(live.get()) {
         if (!original_ || !server_lookahead_sampling_is_greedy(params)) throw std::invalid_argument("lookahead requires a supported greedy sampler");
@@ -48,6 +50,16 @@ public:
 
     std::chrono::nanoseconds clone_time() const { return clone_time_; }
     std::chrono::nanoseconds proposal_time() const { return proposal_time_; }
+
+    // Pointer equality does not detect in-place sampler mutation; caller must serialize.
+    bool same_live_sampler() const noexcept { return live_.get() == original_; }
+    bool ready_to_commit() const noexcept {
+        return !terminal_ && !failed_ && staged_ && same_live_sampler() && accepted_ > 0;
+    }
+    void discard() noexcept {
+        terminal_ = true;
+        staged_.reset();
+    }
 
     // Proposals use a clone of the current staged history without advancing it.
     llama_token proposal(llama_context * ctx, int row) {
@@ -73,10 +85,11 @@ public:
     llama_token target(llama_context * ctx, int row) {
         try {
             check_active(ctx);
+            if (accepted_ == target_capacity) throw std::overflow_error("lookahead target count exceeded");
             const auto token = common_sampler_sample(staged_.get(), ctx, row);
             if (token == LLAMA_TOKEN_NULL) throw std::runtime_error("lookahead sampling failed");
             common_sampler_accept(staged_.get(), token, true);
-            ++accepted_;
+            targets_[accepted_++] = token;
             return token;
         } catch (...) {
             failed_ = true;
@@ -86,7 +99,7 @@ public:
 
     // Call only after the selected KV path is committed and before streaming.
     bool commit() noexcept {
-        if (terminal_ || failed_ || !staged_ || live_.get() != original_ || accepted_ == 0) {
+        if (!ready_to_commit()) {
             terminal_ = true;
             return false;
         }
@@ -96,6 +109,10 @@ public:
     }
 
 private:
+    template <typename Lease, typename Sampling, typename Window> friend class server_lookahead_round_commit;
+    size_t staged_target_count() const noexcept { return accepted_; }
+    llama_token staged_target_at(size_t i) const noexcept { return targets_[i]; }
+
     void check_active(llama_context * ctx) const {
         if (terminal_ || failed_ || !ctx || !staged_ || live_.get() != original_) throw std::logic_error("inactive lookahead sampler");
     }
@@ -103,6 +120,7 @@ private:
     common_sampler_ptr & live_;
     common_sampler * original_ = nullptr;
     common_sampler_ptr staged_;
+    std::array<llama_token, target_capacity> targets_{};
     size_t accepted_ = 0;
     bool failed_ = false;
     bool terminal_ = false;

@@ -67,6 +67,7 @@ public:
     server_lookahead_round_batch(const server_lookahead_round_batch &) = delete;
     server_lookahead_round_batch & operator=(const server_lookahead_round_batch &) = delete;
     const server_lookahead_plan & plan() const { return plan_; }
+    uint64_t lease_generation() const noexcept { return lease_generation_; }
 
     result decode() {
         if (attempted_) return {status::already_used, 0, server_lookahead_admission::ok};

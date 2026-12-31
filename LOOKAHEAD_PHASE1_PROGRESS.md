@@ -314,3 +314,37 @@ Lookahead remains unintegrated into the server scheduler. Streaming, cancellatio
   configurations. This does not prove correctness on other models or backends.
   Scheduler integration, request lifecycle, and atomic KV/sampler/window
   coordination remain unimplemented.
+
+## Isolated round commit and token handoff
+
+- Added a non-owning, test-only finalization seam for an already-decoded
+  reference round. It validates the batch-captured lease generation, staged
+  sampler/window readiness, token-count and position bounds; commits KV,
+  sampler and window in order; and permits one bounded token handoff only
+  after all three succeed. Sampled tokens are recorded by the sampler stage,
+  with a maximum of 32 targets per round. They remain visible to the caller
+  during verification: the caller must not stream them before finalization.
+- Recoverable explicit cancellation aborts the lease and discards stages;
+  stale ownership/window/sampler, a failed abort, any failed/throwing partial
+  commit, or an explicitly unsafe backend outcome reports quarantine without
+  handing out output. Quarantine is a result, **not** an enforced server
+  invalidation. The seam cannot verify that the supplied stages and selected
+  path actually belong to the same request/round; the caller must pair them,
+  choose the verifier/stop boundary, own all dependencies, and serialize the
+  full lifecycle. Pointer checks do not detect in-place sampler changes.
+- The model-backed sampler test now exercises this handoff and recoverable
+  cancellation against serial greedy sampling, including forced acceptance,
+  penalties, grammar/EOG, stale commit/cancel and the 32-target bound. Pure
+  failure injection covers ordering, stale/reacquired leases, invalid bounds,
+  failed cleanup, and partial KV/sampler/window commit; synthetic memory also
+  exercises real lease commit/abort and preserves an unrelated sequence.
+- CPU validation: 18/18 selected CTests, 15/15 separate pinned-reference
+  differential configurations, a no-tools build/test of the commit seam, and
+  an ASan/UBSan failure-injection run passed. The differential checks the
+  reference planner/sampler trace, not this handoff. The checkout and Qwen
+  model were restored from the pushed branch/fixture after snapshot loss; the
+  model's SHA-256 matched the earlier fixture.
+- No production scheduler, request cancellation/stop/streaming integration,
+  lookahead HTTP mode, process-memory reservation, GPU validation or benchmark
+  was added. Separate commit calls are not atomic; a real coordinator must
+  enforce quarantine and lifecycle ownership before exposing any response.

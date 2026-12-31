@@ -9,6 +9,7 @@
 #include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-lookahead-sampling.h"
 #include "../tools/server/server-lookahead-round-batch.h"
+#include "../tools/server/server-lookahead-round-commit.h"
 #include "../tools/server/server-lookahead-window-stage.h"
 
 #include <algorithm>
@@ -17,6 +18,11 @@
 #include <cstdlib>
 #include <memory>
 #include <vector>
+
+using test_round_commit = server_lookahead_round_commit<server_lookahead_sequences,
+        server_lookahead_sampling, server_lookahead_window_stage>;
+static_assert(server_lookahead_sampling::target_capacity == server_lookahead_committed_tokens::capacity,
+        "sampler and handoff bounds must agree");
 
 int main(int argc, char ** argv) {
     common_params params;
@@ -109,8 +115,14 @@ int main(int argc, char ** argv) {
                 if (state.get_revision() != before_revision || common_sampler_last(target_sampler.get()) != before_last) {
                     fprintf(stderr, "discarded staged values changed live state\n"); return 1;
                 }
+                test_round_commit cancelled(lease, discarded_sampler, discarded_window, memory, discarded_batch.lease_generation(), pos, 0, J);
+                server_lookahead_committed_tokens withheld;
+                if (cancelled.take(withheld) || cancelled.cancel() != test_round_commit::result::cancelled ||
+                        cancelled.take(withheld) || discarded_window.has_snapshot()) {
+                    fprintf(stderr, "cancelled round exposed output or failed cleanup\n"); return 1;
+                }
             }
-            if (!lease.abort() || lease.active() || lease.poisoned() ||
+            if (lease.active() || lease.poisoned() ||
                     llama_memory_seq_pos_max(memory, 0) != before_pos || state.get_revision() != before_revision ||
                     common_sampler_last(target_sampler.get()) != before_last ||
                     server_lookahead_context_capacity(target, llama_n_ctx_seq(target)).kv_available_cells != before_cap.kv_available_cells ||
@@ -178,7 +190,35 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "committed stage became active again\n"); return 1;
             } catch (const std::logic_error &) {}
         }
+        if (rounds == 0 && std::getenv("LLAMA_LOOKAHEAD_TEST_TARGET_BOUND")) {
+            server_lookahead_sampling capped(target_sampler, params.sampling);
+            for (size_t i = 0; i < server_lookahead_sampling::target_capacity; ++i) (void) capped.target(target, 0);
+            bool rejected = false;
+            try { (void) capped.target(target, 0); } catch (const std::overflow_error &) { rejected = true; }
+            if (!rejected || capped.ready_to_commit() || capped.commit() || common_sampler_last(target_sampler.get()) != before) {
+                fprintf(stderr, "target bound was not enforced without live mutation\n"); return 1;
+            }
+        }
+        const bool stale_commit = std::getenv("LLAMA_LOOKAHEAD_TEST_STALE_COMMIT") != nullptr;
+        const bool stale_cancel = std::getenv("LLAMA_LOOKAHEAD_TEST_STALE_CANCEL") != nullptr;
+        if (rounds == 0 && (stale_commit || stale_cancel)) {
+            server_lookahead_sampling stale_sampler(target_sampler, params.sampling);
+            (void) stale_sampler.target(target, 0);
+            state.advance({pending, pending}, true); // deliberately invalidate the staged window
+            test_round_commit stale(lease, stale_sampler, window, memory, combined.lease_generation(), pos, 0, J);
+            server_lookahead_committed_tokens output;
+            const auto ret = stale_cancel ? stale.cancel() : stale.commit();
+            if (ret != test_round_commit::result::quarantine || stale.take(output) ||
+                    !lease.active() || window.has_snapshot() || stale_sampler.ready_to_commit() ||
+                    common_sampler_last(target_sampler.get()) != before) {
+                fprintf(stderr, "stale commit was not quarantined without output\n"); return 1;
+            }
+            // No rollback/reuse: destroy the context and its retained lease.
+            std::puts("stale staged round quarantined without output");
+            return 0;
+        }
         server_lookahead_sampling sampling(target_sampler, params.sampling);
+        std::vector<llama_token> expected_tokens;
         std::vector<llama_token> proposals;
         // Independent reference sampler for the reference's root-then-window order.
         common_sampler_ptr reference_sampler(common_sampler_clone(target_sampler.get()));
@@ -211,6 +251,7 @@ int main(int argc, char ** argv) {
             if (actual == LLAMA_TOKEN_NULL || actual != expected) {
                 fprintf(stderr, "greedy mismatch at output %d: lookahead=%d ordinary=%d\n", generated, actual, expected); return 1;
             }
+            expected_tokens.push_back(expected);
             pending = actual;
             selected = pick.seq_id;
             accepted += pick.accepted > 0;
@@ -221,14 +262,17 @@ int main(int argc, char ** argv) {
             verifier.accept(pending);
             window.advance(pick.accepted == 0 ? proposals : std::vector<llama_token>{}, pick.accepted == 0);
         }
-        if (common_sampler_last(target_sampler.get()) != before || state.get_revision() != state_revision ||
-            !lease.commit(selected, pos, pos + round_tokens) || lease.poisoned() || lease.active() ||
-            !sampling.commit() || sampling.commit() || !window.commit() || window.commit() ||
-            common_sampler_last(target_sampler.get()) != pending ||
-            common_sampler_last(serial_sampler.get()) != pending ||
+        test_round_commit completed(lease, sampling, window, memory, combined.lease_generation(), pos, selected, J);
+        server_lookahead_committed_tokens output;
+        if (completed.take(output) || common_sampler_last(target_sampler.get()) != before ||
+            state.get_revision() != state_revision || completed.commit() != test_round_commit::result::committed ||
+            lease.poisoned() || lease.active() || !completed.take(output) || completed.take(output) ||
+            output.size != expected_tokens.size() ||
+            !std::equal(expected_tokens.begin(), expected_tokens.end(), output.tokens.begin()) ||
+            common_sampler_last(target_sampler.get()) != pending || common_sampler_last(serial_sampler.get()) != pending ||
             llama_perf_sampler(common_sampler_get(target_sampler.get())).n_sample != samples_before + round_tokens ||
             sampling.clone_time().count() < 0 || sampling.proposal_time().count() < 0) {
-            fprintf(stderr, "KV or staged sampler commit failed at round %d\n", rounds); return 1;
+            fprintf(stderr, "KV, sampler, window or output handoff failed at round %d\n", rounds); return 1;
         }
         pos += round_tokens;
         ++rounds;

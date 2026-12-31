@@ -472,6 +472,9 @@ if (TARGET gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
+# Pure lookahead commit state-machine tests; no model or server needed.
+llama_build_and_test(test-lookahead-commit.cpp LABEL behavior LINK llama)
+
 # No model is downloaded automatically.
 set(LLAMA_LOOKAHEAD_TEST_MODEL "" CACHE FILEPATH "Local GGUF for optional lookahead CTests")
 if (LLAMA_TESTS_HAVE_MTMD)
@@ -505,6 +508,18 @@ if (LLAMA_TESTS_HAVE_MTMD)
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 30 -c 512 -b 128 -ub 128 -t 2 -l 100+1000)
         llama_test(test-lookahead-sampling NAME lookahead-model-sampler LABEL behavior
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 24 -c 512 -b 128 -ub 128 -t 2)
+        llama_test(test-lookahead-sampling NAME lookahead-model-sampler-bound LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 8 -c 512 -b 128 -ub 128 -t 2)
+        set_tests_properties(lookahead-model-sampler-bound PROPERTIES
+            ENVIRONMENT "LLAMA_LOOKAHEAD_TEST_TARGET_BOUND=1")
+        llama_test(test-lookahead-sampling NAME lookahead-model-commit-stale LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 8 -c 512 -b 128 -ub 128 -t 2)
+        set_tests_properties(lookahead-model-commit-stale PROPERTIES
+            ENVIRONMENT "LLAMA_LOOKAHEAD_TEST_STALE_COMMIT=1")
+        llama_test(test-lookahead-sampling NAME lookahead-model-cancel-stale LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 8 -c 512 -b 128 -ub 128 -t 2)
+        set_tests_properties(lookahead-model-cancel-stale PROPERTIES
+            ENVIRONMENT "LLAMA_LOOKAHEAD_TEST_STALE_CANCEL=1")
         llama_test(test-lookahead-sampling NAME lookahead-model-sampler-penalty LABEL behavior
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 24 -c 512 -b 128 -ub 128 -t 2 -l 100+8 --repeat-penalty 1.4)
         llama_test(test-lookahead-sampling NAME lookahead-model-sampler-accepted LABEL behavior

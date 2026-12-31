@@ -30,6 +30,15 @@ public:
     // Reports ownership of the cloned state, not process RSS or allocator use.
     bool has_snapshot() const noexcept { return staged_ != nullptr; }
 
+    bool same_live_revision() const noexcept { return live_.get_revision() == revision_; }
+    bool ready_to_commit() const noexcept {
+        return !terminal_ && !failed_ && staged_ && same_live_revision();
+    }
+    void discard() noexcept {
+        terminal_ = true;
+        staged_.reset();
+    }
+
     void advance(const std::vector<llama_token> & samples, bool first_sample) {
         try {
             if (terminal_ || failed_ || !staged_ || live_.get_revision() != revision_) {
