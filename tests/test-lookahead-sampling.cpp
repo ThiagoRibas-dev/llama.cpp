@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -29,6 +30,9 @@ int main(int argc, char ** argv) {
     params.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, J);
     params.sampling.backend_sampling = false;
     params.sampling.temp = 0.0f;
+    if (!server_lookahead_sampling_is_greedy(params.sampling)) {
+        fprintf(stderr, "unsupported lookahead sampler configuration\n"); return 1;
+    }
     llama_backend_init();
     auto init = common_init_from_params(params);
     llama_model * model = init->model();
@@ -63,6 +67,18 @@ int main(int argc, char ** argv) {
     }
     common_sampler_accept(target_sampler.get(), pending, true);
     common_sampler_accept(serial_sampler.get(), first, true);
+    {
+        const auto * original = common_sampler_get_candidates(target_sampler.get(), false);
+        common_sampler_ptr clone(common_sampler_clone(target_sampler.get()));
+        const auto * copied = common_sampler_get_candidates(clone.get(), false);
+        if (!original || !copied || original->size != copied->size ||
+            (original->size && (original->data == copied->data || original->data[0].id != copied->data[0].id))) {
+            fprintf(stderr, "sampler clone candidate buffer mismatch\n"); return 1;
+        }
+        common_sampler_copy(target_sampler.get(), clone.get());
+        copied = common_sampler_get_candidates(clone.get(), false);
+        if (original->size != copied->size || (original->size && original->data == copied->data)) return 1;
+    }
     int generated = 1, accepted = 0, rounds = 0;
     bool stop = llama_vocab_is_eog(vocab, pending) || generated == limit;
     llama_pos pos = (llama_pos) prompt.size();
@@ -82,8 +98,7 @@ int main(int argc, char ** argv) {
         // A discarded attempt must leave the live sampler unchanged.
         const auto before = common_sampler_last(target_sampler.get());
         {
-            server_lookahead_sampling discarded(target_sampler);
-            if (discarded.commit()) return 1;
+            server_lookahead_sampling discarded(target_sampler, params.sampling);
             for (int row : plan.window_rows) {
                 if (discarded.proposal(target, row) == LLAMA_TOKEN_NULL) return 1;
             }
@@ -92,7 +107,15 @@ int main(int argc, char ** argv) {
         }
         if (common_sampler_last(target_sampler.get()) != before) return 1;
         {
-            server_lookahead_sampling failed(target_sampler);
+            server_lookahead_sampling empty(target_sampler, params.sampling);
+            if (empty.commit()) return 1;
+            try {
+                (void) empty.target(target, 0);
+                fprintf(stderr, "failed commit did not close stage\n"); return 1;
+            } catch (const std::logic_error &) {}
+        }
+        {
+            server_lookahead_sampling failed(target_sampler, params.sampling);
             (void) failed.target(target, 0);
             try {
                 (void) failed.proposal(nullptr, 0);
@@ -101,27 +124,56 @@ int main(int argc, char ** argv) {
             if (failed.commit() || common_sampler_last(target_sampler.get()) != before) return 1;
         }
         {
-            server_lookahead_sampling superseded(target_sampler);
+            server_lookahead_sampling superseded(target_sampler, params.sampling);
             (void) superseded.target(target, 0);
             common_sampler_ptr replacement(common_sampler_clone(target_sampler.get()));
             target_sampler.swap(replacement);
             if (superseded.commit()) return 1;
             target_sampler.swap(replacement);
-            if (common_sampler_last(target_sampler.get()) != before) return 1;
+            if (superseded.commit() || common_sampler_last(target_sampler.get()) != before) return 1;
+            try {
+                (void) superseded.target(target, 0);
+                fprintf(stderr, "failed commit reactivated stage\n"); return 1;
+            } catch (const std::logic_error &) {}
         }
-        server_lookahead_sampling sampling(target_sampler);
+        const auto samples_before = llama_perf_sampler(common_sampler_get(target_sampler.get())).n_sample;
+        {
+            common_sampler_ptr temporary(common_sampler_clone(target_sampler.get()));
+            server_lookahead_sampling finished(temporary, params.sampling);
+            (void) finished.target(target, 0);
+            if (!finished.commit()) return 1;
+            temporary.reset();
+            if (finished.commit() || temporary) return 1;
+            try {
+                (void) finished.proposal(target, 0);
+                fprintf(stderr, "committed stage became active again\n"); return 1;
+            } catch (const std::logic_error &) {}
+        }
+        server_lookahead_sampling sampling(target_sampler, params.sampling);
         std::vector<llama_token> proposals;
-        for (int row : plan.window_rows) {
-            const auto token = sampling.proposal(target, row);
-            if (token == LLAMA_TOKEN_NULL) return 1;
-            proposals.push_back(token);
-        }
+        // Independent reference sampler for the reference's root-then-window order.
+        common_sampler_ptr reference_sampler(common_sampler_clone(target_sampler.get()));
         server_lookahead_verifier verifier(plan);
         int round_tokens = 0;
         llama_seq_id selected = 0;
         while (!verifier.done()) {
             const auto pick = verifier.pick();
             const llama_token actual = sampling.target(target, pick.row);
+            if (pick.accepted == 0) {
+                const auto reference_root = common_sampler_sample(reference_sampler.get(), target, pick.row);
+                common_sampler_accept(reference_sampler.get(), reference_root, true);
+                if (actual != reference_root) { fprintf(stderr, "reference root sampler mismatch\n"); return 1; }
+                if (!llama_vocab_is_eog(vocab, actual) && generated + 1 < limit) {
+                    for (int row : plan.window_rows) {
+                        const auto token = sampling.proposal(target, row);
+                        const auto expected_proposal = common_sampler_sample(reference_sampler.get(), target, row);
+                        if (token != expected_proposal || token == LLAMA_TOKEN_NULL) {
+                            fprintf(stderr, "reference window sampler mismatch\n"); return 1;
+                        }
+                        proposals.push_back(token);
+                    }
+                }
+            }
             common_batch ordinary(serial.get());
             ordinary.add(pending, pos + round_tokens, 0, true);
             if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, ordinary.get()) != 0) return 1;
@@ -143,11 +195,20 @@ int main(int argc, char ** argv) {
         if (common_sampler_last(target_sampler.get()) != before ||
             !lease.commit(selected, pos, pos + round_tokens) || lease.poisoned() || lease.active() ||
             !sampling.commit() || sampling.commit() || common_sampler_last(target_sampler.get()) != pending ||
-            common_sampler_last(serial_sampler.get()) != pending) {
+            common_sampler_last(serial_sampler.get()) != pending ||
+            llama_perf_sampler(common_sampler_get(target_sampler.get())).n_sample != samples_before + round_tokens ||
+            sampling.clone_time().count() < 0 || sampling.proposal_time().count() < 0) {
             fprintf(stderr, "KV or staged sampler commit failed at round %d\n", rounds); return 1;
         }
         pos += round_tokens;
         ++rounds;
+    }
+    if (std::getenv("LLAMA_LOOKAHEAD_REQUIRE_ACCEPTED") &&
+            (accepted == 0 || generated != limit || llama_vocab_is_eog(vocab, pending))) {
+        fprintf(stderr, "expected accepted draft tokens and the requested output limit\n"); return 1;
+    }
+    if (std::getenv("LLAMA_LOOKAHEAD_REQUIRE_EOG") && (!llama_vocab_is_eog(vocab, pending) || rounds == 0)) {
+        fprintf(stderr, "expected EOG after a lookahead round\n"); return 1;
     }
     printf("sampler parity passed: %d tokens, %d rounds, %d accepted, stop=%s\n", generated, rounds, accepted,
            llama_vocab_is_eog(vocab, pending) ? "eog" : "limit");

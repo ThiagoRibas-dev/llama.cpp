@@ -495,11 +495,11 @@ if (LLAMA_TESTS_HAVE_MTMD)
         llama_test(test-lookahead-sampling NAME lookahead-model-sampler-accepted LABEL behavior
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 30 -c 512 -b 128 -ub 128 -t 2 -l 100+1000)
         set_tests_properties(lookahead-model-sampler-accepted PROPERTIES
-            PASS_REGULAR_EXPRESSION "sampler parity passed: 30 tokens, [0-9]+ rounds, [1-9][0-9]* accepted")
+            ENVIRONMENT "LLAMA_LOOKAHEAD_REQUIRE_ACCEPTED=1")
         llama_test(test-lookahead-sampling NAME lookahead-model-sampler-grammar LABEL behavior
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 24 -c 512 -b 128 -ub 128 -t 2 --grammar [[root ::= "abcdefghij"]])
         set_tests_properties(lookahead-model-sampler-grammar PROPERTIES
-            PASS_REGULAR_EXPRESSION "sampler parity passed: [0-9]+ tokens, [1-9][0-9]* rounds, [0-9]+ accepted, stop=eog")
+            ENVIRONMENT "LLAMA_LOOKAHEAD_REQUIRE_EOG=1")
         find_package(Python3 COMPONENTS Interpreter REQUIRED)
         add_test(NAME lookahead-model-long-prompt
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-lookahead-long-prompt.py

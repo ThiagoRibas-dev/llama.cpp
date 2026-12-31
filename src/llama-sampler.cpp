@@ -719,6 +719,9 @@ static struct llama_sampler * llama_sampler_chain_clone(const struct llama_sampl
         llama_sampler_chain_add(result, llama_sampler_clone(smpl.ptr));
     }
 
+    auto * chain_dst = (llama_sampler_chain *) result->ctx;
+    chain_dst->t_sample_us = chain_src->t_sample_us;
+    chain_dst->n_sample    = chain_src->n_sample;
     return result;
 }
 
@@ -3826,9 +3829,11 @@ static struct llama_sampler * llama_sampler_adaptive_p_clone(const struct llama_
     auto * result     = llama_sampler_init_adaptive_p(ctx->target, ctx->decay, ctx->seed);
     auto * result_ctx = (llama_sampler_adaptive_p *) result->ctx;
 
-    // copy everything (target, decay, seed, and RNG are already set)
+    result_ctx->seed_cur          = ctx->seed_cur;
+    result_ctx->rng               = ctx->rng;
     result_ctx->weighted_sum      = ctx->weighted_sum;
     result_ctx->total_weight      = ctx->total_weight;
+    result_ctx->original_probs    = ctx->original_probs;
     result_ctx->pending_token_id  = ctx->pending_token_id;
     result_ctx->pending_token_idx = ctx->pending_token_idx;
 

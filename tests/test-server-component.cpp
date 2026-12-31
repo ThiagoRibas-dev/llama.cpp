@@ -9,6 +9,7 @@
 #include "../tools/server/server-lookahead.h"
 #include "../tools/server/server-lookahead-budget.h"
 #include "../tools/server/server-lookahead-sequences.h"
+#include "../tools/server/server-lookahead-sampling.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
 #include "../tools/server/server-schema.h"
@@ -2463,6 +2464,35 @@ static void test_lookahead_sequence_lease(testing & t) {
     t.assert_true("rejection does not poison", !lease.poisoned());
 }
 
+static void test_lookahead_sampler_gate(testing & t) {
+    common_params_sampling p;
+    p.temp = 0.0f;
+    t.assert_true("default greedy chain", server_lookahead_sampling_is_greedy(p));
+    p.samplers = { COMMON_SAMPLER_TYPE_ADAPTIVE_P };
+    t.assert_true("reject adaptive even at temperature zero", !server_lookahead_sampling_is_greedy(p));
+    p = common_params_sampling{};
+    p.temp = 0.0f;
+    p.xtc_probability = 0.1f;
+    t.assert_true("reject random xtc", !server_lookahead_sampling_is_greedy(p));
+    p.xtc_probability = 0.0f;
+    p.mirostat = 1;
+    t.assert_true("reject mirostat", !server_lookahead_sampling_is_greedy(p));
+    p.mirostat = 0;
+    p.n_probs = 1;
+    t.assert_true("reject probability output", !server_lookahead_sampling_is_greedy(p));
+    p.n_probs = 0;
+    p.backend_sampling = true;
+    t.assert_true("reject backend sampling", !server_lookahead_sampling_is_greedy(p));
+    p.backend_sampling = false;
+    p.samplers.clear();
+    t.assert_true("reject empty chain", !server_lookahead_sampling_is_greedy(p));
+    p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_TOP_K };
+    t.assert_true("reject temperature not last", !server_lookahead_sampling_is_greedy(p));
+    p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE };
+    p.dynatemp_range = 0.1f;
+    t.assert_true("reject dynamic temperature", !server_lookahead_sampling_is_greedy(p));
+}
+
 static void test_lookahead_rollback_failures(testing & t) {
     auto make_memory = [] {
         lookahead_test_memory m;
@@ -2773,6 +2803,7 @@ int main(int argc, char ** argv) {
 
     t.test("lookahead_resource_preflight",    test_lookahead_resource_preflight);
     t.test("lookahead_sequence_lease",         test_lookahead_sequence_lease);
+    t.test("lookahead_sampler_gate",           test_lookahead_sampler_gate);
     t.test("lookahead_rollback_failures",      test_lookahead_rollback_failures);
     t.test("server_sequence_capacity",         test_server_sequence_capacity);
     t.test("server_batch_memberships",         test_server_batch_memberships);

@@ -4,8 +4,8 @@
 Requires a previously built shared-library CPU build, a local model, patch and a
 C++ compiler. No model is downloaded. The patch applies to a temporary copy;
 the reference example and the working tree are never modified. This exercises
-real reference batches and verification row/sequence selections, but uses the
-example's samples and does not test server integration or independent logits.
+real reference batches, verification selections, and staged sampler/window
+traces, but does not test server integration or independent logits.
 """
 import argparse
 import hashlib
@@ -53,17 +53,16 @@ def main():
         run(cmd)
         configs = ((1, 3, 1), (3, 3, 4), (4, 5, 1), (7, 8, 5), (15, 5, 15))
         for w, j, g in configs:
-            for biased in (False, True):
+            for label, extra in (('ordinary', []), ('biased', ['-l', '100+1000']),
+                                 ('penalty', ['-l', '100+8', '--repeat-penalty', '1.4'])):
                 env = dict(os.environ, LA_W=str(w), LA_J=str(j), LA_G=str(g))
                 cmd = [str(executable), '-m', str(model), '-p', 'Audit this small model', '-n', '80',
-                       '--temp', '0', '--seed', '42', '-c', '512', '-b', '256', '-ub', '256', '-t', '2']
-                if biased:
-                    cmd += ['-l', '100+1000']
+                       '--temp', '0', '--seed', '42', '-c', '512', '-b', '256', '-ub', '256', '-t', '2'] + extra
                 result = run(cmd, env=env, capture_output=True, text=True, errors='replace')
                 match = re.search(r'DIFFERENTIAL rounds=\d+ accepted=\d+', result.stderr)
                 if match is None:
                     raise RuntimeError(f'missing differential result for {w}/{j}/{g}: {result.stderr[-2000:]}')
-                print(f'W/J/G={w}/{j}/{g} {"biased" if biased else "ordinary"}: {match.group()}', flush=True)
+                print(f'W/J/G={w}/{j}/{g} {label}: {match.group()}', flush=True)
 
 
 if __name__ == '__main__':

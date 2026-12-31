@@ -1,20 +1,21 @@
 --- lookahead.cpp
 +++ lookahead-instrumented.cpp
-@@ -0,0 +1,2 @@
+@@ -0,0 +1,3 @@
 +#include "server-lookahead.h"
++#include "server-lookahead-sampling.h"
 +#include <cstdlib>
-@@ -52,3 +54,3 @@
+@@ -52,3 +55,3 @@
 -    const int W = 15; // lookahead window
 -    const int N = 5;  // n-gram size
 -    const int G = 15; // max verification n-grams
 +    const int W = std::getenv("LA_W") ? std::atoi(std::getenv("LA_W")) : 15; // lookahead window
 +    const int N = std::getenv("LA_J") ? std::atoi(std::getenv("LA_J")) : 5;  // n-gram size
 +    const int G = std::getenv("LA_G") ? std::atoi(std::getenv("LA_G")) : 15; // max verification n-grams
-@@ -167,0 +170,3 @@
-+
+@@ -168,0 +172,3 @@
 +    server_lookahead_reference reference_check(llama_vocab_n_tokens(vocab), W, N, G);
 +    int trace_rounds = 0;
-@@ -262,0 +268,25 @@
++
+@@ -262,0 +269,27 @@
 +        {
 +            const auto expected = reference_check.plan(id, n_past, seq_id_all);
 +            if (expected.rows.size() != batch.tokens.size() || expected.candidates.size() != ngrams_cur.size()) {
@@ -39,21 +40,31 @@
 +        }
 +
 +        server_lookahead_verifier selector_check(reference_check.plan(id, n_past, seq_id_all));
++        common_sampler_ptr sampler_copy(common_sampler_clone(smpl));
++        server_lookahead_sampling sampler_check(sampler_copy, params.sampling);
 +
-@@ -290,0 +321,6 @@
+@@ -290,0 +324,6 @@
 +            if (selector_check.done()) { fprintf(stderr, "SELECTOR early done round=%d depth=%d\n", trace_rounds, v); return 43; }
 +            const auto selector_pick = selector_check.pick();
 +            if (selector_pick.row != i_batch || selector_pick.seq_id != seq_id_best || selector_pick.accepted != v) {
 +                fprintf(stderr, "SELECTOR mismatch round=%d depth=%d row=%d/%d id=%d/%d\n", trace_rounds, v, selector_pick.row, i_batch, selector_pick.seq_id, seq_id_best); return 43;
 +            }
 +
-@@ -320,0 +357,2 @@
-+
+@@ -294,0 +334,3 @@
++            if (sampler_check.target(ctx, i_batch) != id) {
++                fprintf(stderr, "SAMPLER target mismatch round=%d depth=%d\n", trace_rounds, v); return 44;
++            }
+@@ -321,0 +364,2 @@
 +            selector_check.accept(id);
-@@ -384,0 +423,2 @@
++
+@@ -369,0 +414,3 @@
++                        if (sampler_check.proposal(ctx, ngrams_cur.size()*(N-1) + W*(N - 2) + i) != tokens_j[N - 2][i]) {
++                            fprintf(stderr, "SAMPLER window mismatch round=%d index=%d\n", trace_rounds, i); return 44;
++                        }
+@@ -384,0 +432,2 @@
 +            reference_check.advance(v == 0 ? tokens_j[N - 2] : std::vector<llama_token>{}, v == 0);
 +
-@@ -442,0 +483 @@
+@@ -442,0 +492 @@
 +        if (!selector_check.done()) { fprintf(stderr, "SELECTOR not done round=%d\n", trace_rounds); return 43; }
-@@ -474,0 +516 @@
+@@ -474,0 +525 @@
 +    fprintf(stderr, "DIFFERENTIAL rounds=%d accepted=%d\n", trace_rounds, n_accept);

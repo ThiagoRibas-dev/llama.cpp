@@ -95,6 +95,46 @@ static void test_dist_singleton_rng() {
     llama_sampler_free(control);
 }
 
+static void test_adaptive_clone() {
+    const std::vector<float> logits = { 0.1f, 0.5f, 1.2f, -0.3f, 0.7f, 1.5f, 0.2f, -1.0f };
+    for (uint32_t seed : { 42u, LLAMA_DEFAULT_SEED }) {
+        llama_sampler * original = llama_sampler_init_adaptive_p(0.2f, 0.9f, seed);
+        for (int i = 0; i < 7; ++i) {
+            const auto token = sample_dist(original, logits);
+            llama_sampler_accept(original, token);
+        }
+        // Clone between sampling and acceptance: pending probabilities must survive.
+        const auto pending = sample_dist(original, logits);
+        llama_sampler * clone = llama_sampler_clone(original);
+        llama_sampler_accept(original, pending);
+        llama_sampler_accept(clone, pending);
+        for (int i = 0; i < 64; ++i) {
+            const auto token = sample_dist(original, logits);
+            GGML_ASSERT(token == sample_dist(clone, logits));
+            llama_sampler_accept(original, token);
+            llama_sampler_accept(clone, token);
+        }
+        llama_sampler_free(original);
+        llama_sampler_free(clone);
+    }
+}
+
+static void test_chain_clone_performance() {
+    llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chain, llama_sampler_init_dist(42));
+    const std::vector<float> logits = { 0.0f, 1.0f, 2.0f, 3.0f };
+    for (int i = 0; i < 4; ++i) llama_sampler_accept(chain, sample_dist(chain, logits));
+    const auto before = llama_perf_sampler(chain);
+    llama_sampler * clone = llama_sampler_clone(chain);
+    const auto copied = llama_perf_sampler(clone);
+    GGML_ASSERT(copied.n_sample == before.n_sample && copied.t_sample_ms == before.t_sample_ms);
+    llama_sampler_accept(clone, sample_dist(clone, logits));
+    GGML_ASSERT(llama_perf_sampler(clone).n_sample == before.n_sample + 1);
+    GGML_ASSERT(llama_perf_sampler(chain).n_sample == before.n_sample);
+    llama_sampler_free(clone);
+    llama_sampler_free(chain);
+}
+
 static void test_temp(const std::vector<float> & probs, const std::vector<float> & probs_expected, float temp) {
     sampler_tester tester(probs, probs_expected);
 
@@ -444,6 +484,8 @@ int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_adaptive_clone();
+    test_chain_clone_performance();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);
