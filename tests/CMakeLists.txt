@@ -477,6 +477,7 @@ set(LLAMA_LOOKAHEAD_TEST_MODEL "" CACHE FILEPATH "Local GGUF for optional lookah
 if (LLAMA_TESTS_HAVE_MTMD)
     llama_build(test-lookahead-serial.cpp LINK llama-common mtmd)
     llama_build(test-lookahead-rounds.cpp LINK llama-common mtmd)
+    llama_build(test-lookahead-sampling.cpp LINK llama-common mtmd)
     if (LLAMA_LOOKAHEAD_TEST_MODEL)
         if (NOT EXISTS "${LLAMA_LOOKAHEAD_TEST_MODEL}")
             message(FATAL_ERROR "LLAMA_LOOKAHEAD_TEST_MODEL does not exist")
@@ -487,6 +488,18 @@ if (LLAMA_TESTS_HAVE_MTMD)
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 32 -c 512 -b 128 -ub 128 -t 2)
         llama_test(test-lookahead-rounds NAME lookahead-model-rounds-accepted LABEL behavior
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 30 -c 512 -b 128 -ub 128 -t 2 -l 100+1000)
+        llama_test(test-lookahead-sampling NAME lookahead-model-sampler LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 24 -c 512 -b 128 -ub 128 -t 2)
+        llama_test(test-lookahead-sampling NAME lookahead-model-sampler-penalty LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 24 -c 512 -b 128 -ub 128 -t 2 -l 100+8 --repeat-penalty 1.4)
+        llama_test(test-lookahead-sampling NAME lookahead-model-sampler-accepted LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 30 -c 512 -b 128 -ub 128 -t 2 -l 100+1000)
+        set_tests_properties(lookahead-model-sampler-accepted PROPERTIES
+            PASS_REGULAR_EXPRESSION "sampler parity passed: 30 tokens, [0-9]+ rounds, [1-9][0-9]* accepted")
+        llama_test(test-lookahead-sampling NAME lookahead-model-sampler-grammar LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 24 -c 512 -b 128 -ub 128 -t 2 --grammar [[root ::= "abcdefghij"]])
+        set_tests_properties(lookahead-model-sampler-grammar PROPERTIES
+            PASS_REGULAR_EXPRESSION "sampler parity passed: [0-9]+ tokens, [1-9][0-9]* rounds, [0-9]+ accepted, stop=eog")
         find_package(Python3 COMPONENTS Interpreter REQUIRED)
         add_test(NAME lookahead-model-long-prompt
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-lookahead-long-prompt.py

@@ -68,12 +68,12 @@ cmake -S . -B build-lookahead-tests -G Ninja \
   -DLLAMA_BUILD_SERVER=ON \
   -DLLAMA_LOOKAHEAD_TEST_MODEL="$HOME/models/Qwen3-0.6B-Q4_0.gguf"
 cmake --build build-lookahead-tests --target \
-  test-server-component test-lookahead-serial test-lookahead-rounds -j 2
+  test-server-component test-lookahead-serial test-lookahead-rounds test-lookahead-sampling -j 2
 ctest --test-dir build-lookahead-tests --output-on-failure \
   -R '^(test-server-component|lookahead-model-.*)$'
 ```
 
-The model-backed cases check serial logits, ordinary and biased multi-round greedy parity, and long-prompt chunking. They are correctness checks, not benchmarks or end-to-end server tests. The reference differential script also passed all five settings on Qwen in ordinary and strongly biased greedy modes. A normal unmodified server completion returned HTTP 200 and eight output tokens on this model. Neither validates a lookahead-enabled server, which still does not exist.
+The model-backed cases check serial logits, ordinary and biased multi-round greedy parity, staged common-sampler behavior, and long-prompt chunking. They are correctness checks, not benchmarks or end-to-end server tests. The reference differential script also passed all five settings on Qwen in ordinary and strongly biased greedy modes. A normal unmodified server completion returned HTTP 200 and eight output tokens on this model. Neither validates a lookahead-enabled server, which still does not exist.
 
 ## Server batch representation batch
 
@@ -125,4 +125,12 @@ The audit's four findings were addressed in the groundwork, not in a new server 
 - CMake no longer creates mtmd/server-context-dependent test targets when those libraries are absent. Standalone mtmd can still supply the lookahead test targets. Lookahead plans/preflight also reject a maximum position of `INT32_MAX`, whose exclusive end cannot be represented.
 - Fault-injection tests cover rejected commits followed by rollback, owner/temporary removal failures, partial-copy exceptions and commit-copy exceptions. The model-backed serial test additionally checks rollback/replay and quarantine after prefix loss.
 
-Set `-DLLAMA_LOOKAHEAD_TEST_MODEL=/path/to/model.gguf` at configure time and build `test-lookahead-serial` and `test-lookahead-rounds` to register the four opt-in model CTests. With the Qwen Q4_0 file above on CPU, all four passed (serial, ordinary rounds, biased rounds, and chunked long prompts); the full component suite passed 123 tests / 1,565 assertions. The complete no-tools/no-mtmd build and `test-sampling` run passed; the standalone-mtmd configuration built both lookahead targets and all three mtmd test targets, and its C API and implementation tests passed (35 tests / 959 assertions for the latter). These checks do not establish server scheduling, sampler/streaming/cancellation correctness, true concurrency, hybrid/recurrent support, GPU behavior or performance; lookahead remains unintegrated into llama-server.
+At this stage, four model CTests were registered with `-DLLAMA_LOOKAHEAD_TEST_MODEL=/path/to/model.gguf`. With the Qwen Q4_0 file above on CPU, all four passed (serial, ordinary rounds, biased rounds, and chunked long prompts); the full component suite passed 123 tests / 1,565 assertions. The complete no-tools/no-mtmd build and `test-sampling` run passed; the standalone-mtmd configuration built both lookahead targets and all three mtmd test targets, and its C API and implementation tests passed (35 tests / 959 assertions for the latter). These checks do not establish server scheduling, sampler/streaming/cancellation correctness, true concurrency, hybrid/recurrent support, GPU behavior or performance; lookahead remains unintegrated into llama-server.
+
+## Staged common-sampler groundwork
+
+`server-lookahead-sampling.h` stages target sampling and accepted-token history on a cloned `common_sampler`; proposal sampling uses separate clones so it cannot advance the staged target sampler. The live sampler is swapped only after the caller commits the selected KV path, and a failed or discarded stage leaves it untouched. The caller must serialize access, keep the live sampler alive and unchanged throughout the stage, disable backend sampling, and not retain pointers to the replaced sampler. If a sampler commit fails after KV commit, the caller must quarantine or fully restore the combined state; the helper is not a complete KV/window/prompt transaction. Sampler clones and candidate buffers also require separate memory accounting. Nothing is streamed by this helper.
+
+The new model-backed assembly test compares staged sampling with an ordinary serial `common_sampler` at every target decision. It exercises discarded and failed stages, sampler replacement rejection, and commit after scoped KV selection. On the documented Qwen Q4_0 CPU build, ordinary greedy sampling passed 24 tokens (6 accepted), configured repetition penalty plus bias passed 24 tokens, strong bias passed 30 tokens (18 accepted), and a small grammar reached EOG after seven tokens. A synthetic fixture also passed 12 tokens. These checks exercise selected sampler configurations, not all sampler chains or stochastic equivalence. The grammar test does **not** enable grammar support in a server lookahead mode. An ordinary Qwen server completion still matched the eight-token baseline, but this is an off-mode regression only.
+
+The sampler stage is not connected to `server-context.cpp`. Server admission, atomic KV/window/prompt/sampler lifecycle, request stop/stream/cancellation handling, failure recovery and an actual opt-in endpoint remain to be implemented and tested. Do not treat the staged helper as a usable lookahead server feature.
