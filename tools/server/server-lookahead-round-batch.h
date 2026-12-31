@@ -33,7 +33,7 @@ public:
             reference_(state), reference_revision_(state.get_revision()), vocab_(state.get_vocab_size()), width_(state.get_width()),
             ngram_size_(state.get_ngram_size()), max_ngrams_(state.get_max_ngrams()), pos_(pos) {
         if (!context_ready() || !lease_.owns(llama_get_memory(ctx_), lease_generation_) ||
-                lease_.ids().size() != (size_t) (1 + width_ + max_ngrams_) || lease_.ids()[0] != 0 ||
+                !lease_.matches_partition(width_, max_ngrams_) || lease_.ids()[0] != 0 ||
                 vocab_ != llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_))) || !append_position()) {
             throw std::invalid_argument("unsupported lookahead context, lease, or position");
         }
@@ -56,6 +56,13 @@ public:
         plan_ = std::move(plan);
         batch_ = std::move(staged);
     }
+
+    // Reference members do not extend the lifetime of constructor arguments.
+    // Reject direct temporaries; callers still must keep lvalues alive.
+    server_lookahead_round_batch(llama_context *, int64_t, const server_lookahead_reference &&,
+            llama_token, llama_pos, const server_lookahead_sequences &) = delete;
+    server_lookahead_round_batch(llama_context *, int64_t, const server_lookahead_reference &,
+            llama_token, llama_pos, const server_lookahead_sequences &&) = delete;
 
     server_lookahead_round_batch(const server_lookahead_round_batch &) = delete;
     server_lookahead_round_batch & operator=(const server_lookahead_round_batch &) = delete;

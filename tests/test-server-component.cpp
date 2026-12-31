@@ -8,6 +8,7 @@
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-lookahead.h"
 #include "../tools/server/server-lookahead-budget.h"
+#include "../tools/server/server-lookahead-round-batch.h"
 #include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-lookahead-sampling.h"
 #include "../tools/server/server-queue.h"
@@ -30,6 +31,7 @@
 #include <regex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -37,6 +39,24 @@
 #include <csignal>
 #include <sys/resource.h>
 #endif
+
+// A round stores these objects by reference. Direct temporary arguments must be
+// rejected at compile time; lvalues still require caller-managed lifetimes.
+using lookahead_round = server_lookahead_round_batch;
+using lookahead_state = server_lookahead_reference;
+using lookahead_lease = server_lookahead_sequences;
+static_assert(std::is_constructible<lookahead_round, llama_context *, int64_t, const lookahead_state &,
+              llama_token, llama_pos, const lookahead_lease &>::value, "lvalue round must remain supported");
+static_assert(!std::is_constructible<lookahead_round, llama_context *, int64_t, lookahead_state &&,
+              llama_token, llama_pos, const lookahead_lease &>::value, "temporary state must be rejected");
+static_assert(!std::is_constructible<lookahead_round, llama_context *, int64_t, const lookahead_state &&,
+              llama_token, llama_pos, const lookahead_lease &>::value, "const temporary state must be rejected");
+static_assert(!std::is_constructible<lookahead_round, llama_context *, int64_t, const lookahead_state &,
+              llama_token, llama_pos, lookahead_lease &&>::value, "temporary lease must be rejected");
+static_assert(!std::is_constructible<lookahead_round, llama_context *, int64_t, const lookahead_state &,
+              llama_token, llama_pos, const lookahead_lease &&>::value, "const temporary lease must be rejected");
+static_assert(!std::is_constructible<lookahead_round, llama_context *, int64_t, lookahead_state &&,
+              llama_token, llama_pos, lookahead_lease &&>::value, "two temporary arguments must be rejected");
 
 // unit tests for server internal components, no model required
 // NOTE: end-to-end tests live in tools/server/tests
@@ -2466,6 +2486,11 @@ static void test_lookahead_sequence_lease(testing & t) {
     t.assert_true("reject bad candidate count", invalid(1, 5, 2, 0));
     server_lookahead_sequences lease(1, 6, 2, 2);
     t.assert_true("deterministic IDs", lease.ids() == std::vector<llama_seq_id>({0, 1, 2, 3, 4}));
+    t.assert_true("correct partition", lease.matches_partition(2, 2));
+    t.assert_true("reject equal-total smaller width", !lease.matches_partition(1, 3));
+    t.assert_true("reject equal-total larger width", !lease.matches_partition(3, 1));
+    t.assert_true("reject invalid partition", !lease.matches_partition(0, 4) && !lease.matches_partition(2, -1));
+    t.assert_true("reject mismatched candidate capacity", !lease.matches_partition(2, 1));
     t.assert_true("reject null memory", !lease.acquire(nullptr));
     t.assert_true("idle remains idle", !lease.active());
     t.assert_true("release idle", lease.release());

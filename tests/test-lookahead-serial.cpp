@@ -7,6 +7,7 @@
 #include "../tools/server/server-lookahead.h"
 #include "../tools/server/server-lookahead-budget.h"
 #include "../tools/server/server-lookahead-sequences.h"
+#include "../tools/server/server-lookahead-round-batch.h"
 #include "../tools/server/server-batch.h"
 
 #include <algorithm>
@@ -159,7 +160,11 @@ int main(int argc, char ** argv) {
         }
     }
     combined.render(0, combined.size());
-    if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, combined.view.get()) != 0) return 1;
+    // Exercise the actual exclusive submission seam before comparing every
+    // output row to its independently reconstructed serial history below.
+    server_lookahead_round_batch submitted(coupled, llama_n_ctx_seq(coupled), state, 100,
+            (llama_pos) prompt.size(), lease);
+    if (submitted.decode().state != server_lookahead_round_batch::status::ok) return 1;
     const auto decoded_cap = server_lookahead_context_capacity(coupled, llama_n_ctx_seq(coupled));
     if (!decoded_cap.kv_available_known || decoded_cap.kv_available_cells + plan.rows.size() != cap.kv_available_cells) {
         fprintf(stderr, "round physical-cell accounting mismatch\n"); return 1;

@@ -32,6 +32,11 @@ public:
     server_lookahead_sequences & operator=(server_lookahead_sequences &&) = delete;
 
     const std::vector<llama_seq_id> & ids() const { return ids_; }
+    // The width fixes the boundary between window and verification IDs.
+    bool matches_partition(int32_t width, int32_t max_ngrams) const {
+        return width > 0 && max_ngrams > 0 && width == first_verification_ - 1 &&
+                (uint64_t) 1 + (uint64_t) width + (uint64_t) max_ngrams == ids_.size();
+    }
     bool active() const { return memory_ != nullptr; }
     bool poisoned() const { return poisoned_; }
     uint64_t generation() const { return generation_; }

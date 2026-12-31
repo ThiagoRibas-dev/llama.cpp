@@ -88,6 +88,24 @@ int main(int argc, char ** argv) {
         if (rounds == 0) {
             if (llama_lookahead_context_supported(nullptr) || !llama_lookahead_context_supported(target)) return 1;
             const auto before = server_lookahead_context_capacity(target, llama_n_ctx_seq(target));
+            // Equal total ID counts do not imply the same verification boundary.
+            // Reject both mismatched partitions before a decode changes KV state.
+            if (!lease.abort()) return 1;
+            for (int mismatch : {-1, 1}) {
+                server_lookahead_sequences wrong(1, llama_n_seq_max(target), W + mismatch, G - mismatch);
+                if (!wrong.acquire(memory)) return 1;
+                bool partition_rejected = false;
+                try {
+                    server_lookahead_round_batch bad(target, llama_n_ctx_seq(target), state, pending, pos, wrong);
+                } catch (const std::invalid_argument &) { partition_rejected = true; }
+                const auto after = server_lookahead_context_capacity(target, llama_n_ctx_seq(target));
+                if (!partition_rejected || !wrong.active() || !after.kv_available_known ||
+                        after.kv_available_cells != before.kv_available_cells ||
+                        llama_memory_seq_pos_max(memory, 0) != pos - 1 || !wrong.abort()) {
+                    fprintf(stderr, "equal-size mismatched lease partition was not rejected without mutation\n"); return 1;
+                }
+            }
+            if (!lease.acquire(memory)) return 1;
             bool rejected = false;
             try {
                 server_lookahead_round_batch bad(target, pos, state, pending, pos, lease);

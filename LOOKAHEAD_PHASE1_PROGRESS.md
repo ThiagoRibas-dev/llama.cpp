@@ -251,3 +251,21 @@ Lookahead remains unintegrated into the server scheduler. Streaming, cancellatio
   planner/sampler trace and is not a server endpoint test.
 - Production scheduler ownership, fallbacks, sampler/stop/stream lifecycle,
   lookahead HTTP parity and performance evidence remain outstanding.
+
+## Exclusive-round audit fixes
+
+- Round staging now checks that the lease's exact window/verification partition
+  matches the reference state, not merely the total sequence-ID count. Equal-size
+  mismatches on either side are rejected before decode. Model-backed tests
+  verify rejection without changing owner bounds or physical KV usage and then
+  abort/reacquire the lease; component tests exercise partition boundaries.
+- Round construction now rejects direct temporary reference-state and lease
+  arguments, including const rvalues, at compile time. This prevents the audited
+  temporary use-after-scope; it is not general lifetime ownership. The caller
+  must still keep lvalue state, lease, and context alive and hold exclusivity.
+- The serial oracle now decodes its first combined round through the new seam,
+  comparing every output row with independent serial histories. On CPU Qwen,
+  14/14 selected component/model/sampler/KV CTests passed, including the
+  accepted-round, KV-race, abort and long-prompt cases. The original temporary
+  reproducer now fails compilation as intended. No production server mode or
+  scheduler integration was added.
