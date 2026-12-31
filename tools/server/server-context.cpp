@@ -19,6 +19,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/llama-cparams.h" // LLAMA_MAX_SEQ
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1154,7 +1155,17 @@ private:
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
+        // Output reservation needs at least one row per context sequence,
+        // including internal sequences that are not request slots. Validate
+        // before fitting or loading a model so invalid settings fail cleanly.
+        const int32_t seq_capacity = std::max(params_base.n_parallel, params_base.n_seq_capacity);
+        if (params_base.n_seq_capacity > 0 &&
+                (seq_capacity > LLAMA_MAX_SEQ || seq_capacity > params_base.n_batch)) {
+            SRV_ERR("internal sequence capacity %d exceeds maximum %d or batch capacity %d\n",
+                    seq_capacity, LLAMA_MAX_SEQ, params_base.n_batch);
+            return false;
+        }
+        params_base.n_outputs_max = std::max(output_limits.total, seq_capacity);
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();

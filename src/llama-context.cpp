@@ -393,6 +393,12 @@ llama_context::llama_context(
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+    // The output buffer always reserves at least one row per sequence, even
+    // before the first decode. Reject this configuration before output_reserve
+    // rather than aborting the process at its internal assertion.
+    if (cparams.n_outputs_max < cparams.n_seq_max) {
+        throw std::runtime_error("n_outputs_max must be at least n_seq_max");
+    }
 
     // Initialize backend samplers here so they are part of the sampling graph
     // before the reserve passes run later in this function. This avoids a later

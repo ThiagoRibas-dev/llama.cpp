@@ -184,3 +184,18 @@ Lookahead remains unintegrated into the server scheduler. Streaming, cancellatio
 - **Still not implemented:** an opt-in lookahead server mode, request/model
   eligibility, scheduler ownership and atomic round coordination, streaming
   and stop handling, end-to-end server parity, benchmarks, and hybrid support.
+
+## Capacity-audit fix, batch 1: context initialization
+
+- Server output reservation now covers internal sequence capacity as well as
+  request-slot output needs, before fitting/loading the model. Impossible
+  explicit internal capacity beyond the logical batch or `LLAMA_MAX_SEQ`
+  fails cleanly. This is initial reservation only: a future lookahead mode
+  must still size the complete round's logits and other resources explicitly.
+- A core context whose resolved output capacity is less than its sequence
+  count now returns an initialization error instead of reaching a fatal output
+  reservation assertion. This applies to direct callers as well as the server.
+- Added optional model-backed `server_context` tests: one request slot and
+  five internal sequences, with and without fit; a direct invalid-output
+  context; and batch/sequence-limit rejection. CPU Qwen build and 12/12
+  selected CTests passed. No lookahead endpoint has been enabled.
