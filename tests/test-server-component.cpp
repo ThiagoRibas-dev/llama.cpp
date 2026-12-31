@@ -2408,6 +2408,8 @@ static void test_lookahead_sequence_lease(testing & t) {
     t.assert_true("reject null memory", !lease.acquire(nullptr));
     t.assert_true("idle remains idle", !lease.active());
     t.assert_true("release idle", lease.release());
+    t.assert_true("idle commit rejected", !lease.commit(3, 1, 2));
+    t.assert_true("rejection does not poison", !lease.poisoned());
 }
 
 static void test_server_sequence_capacity(testing & t) {

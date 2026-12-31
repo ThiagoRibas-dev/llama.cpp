@@ -178,6 +178,88 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    // Build a second round with a longer verification branch and commit only
+    // its first drafted token. The later token must be discarded.
+    const llama_pos round_start = llama_memory_seq_pos_max(memory, 0);
+    const llama_pos sentinel_before = llama_memory_seq_pos_max(memory, sentinel);
+    if (!lease.acquire(memory)) { fprintf(stderr, "commit fixture acquire failed\n"); return 1; }
+    const llama_seq_id chosen = lease.ids()[1 + W];
+    common_batch verify(coupled);
+    verify.add(prompt.back(), round_start + 1, chosen, false);
+    verify.add(100, round_start + 2, chosen, true);
+    if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, verify.get()) != 0) return 1;
+    if (lease.commit(lease.ids()[1], round_start, round_start + 2) || lease.poisoned() || !lease.active() ||
+        lease.commit(chosen, round_start, round_start + 4) || lease.poisoned() || !lease.active()) {
+        fprintf(stderr, "invalid commit was not rejected before mutation\n"); return 1;
+    }
+    if (!lease.commit(chosen, round_start, round_start + 2) || lease.active() || lease.poisoned() ||
+        llama_memory_seq_pos_max(memory, 0) != round_start + 1 ||
+        llama_memory_seq_pos_max(memory, sentinel) != sentinel_before) {
+        fprintf(stderr, "partial path commit failed or affected sentinel\n"); return 1;
+    }
+    std::vector<llama_token> committed = prompt;
+    committed.push_back(plan.rows[0].token);
+    committed.push_back(prompt.back()); // earlier owner continuation
+    committed.push_back(prompt.back()); // accepted first verification token
+    committed.push_back(100);           // new probe token
+    if ((llama_pos) committed.size() - 1 != round_start + 2) {
+        fprintf(stderr, "commit fixture position mismatch\n"); return 1;
+    }
+    common_batch probe(coupled);
+    probe.add(committed.back(), round_start + 2, 0, true);
+    if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, probe.get()) != 0) return 1;
+    llama_memory_clear(llama_get_memory(serial.get()), true);
+    common_batch committed_linear(serial.get());
+    for (size_t i = 0; i < committed.size(); ++i) {
+        committed_linear.clear();
+        committed_linear.add(committed[i], (llama_pos) i, 0, i + 1 == committed.size());
+        if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, committed_linear.get()) != 0) return 1;
+    }
+    const float * committed_logits = llama_get_logits_ith(coupled, 0);
+    const float * serial_logits = llama_get_logits_ith(serial.get(), -1);
+    if (!committed_logits || !serial_logits) return 1;
+    for (int k = 0; k < n_vocab; ++k) {
+        if (!std::isfinite(committed_logits[k]) || !std::isfinite(serial_logits[k]) ||
+            std::abs((double) committed_logits[k] - serial_logits[k]) > 0.05 + 0.005 * std::abs((double) serial_logits[k])) {
+            fprintf(stderr, "committed prefix mismatch at token %d\n", k); return 1;
+        }
+    }
+    // No-match commit retains only the owner root, then a full-match commit
+    // transfers both candidate tokens. Compare the resulting continuation.
+    const llama_pos next_round = llama_memory_seq_pos_max(memory, 0);
+    if (!lease.acquire(memory) || !lease.commit(0, next_round, next_round + 1) || lease.poisoned()) {
+        fprintf(stderr, "no-match commit failed\n"); return 1;
+    }
+    if (!lease.acquire(memory)) return 1;
+    common_batch full(coupled);
+    full.add(100, next_round + 1, chosen, false);
+    full.add(prompt.back(), next_round + 2, chosen, true);
+    if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, full.get()) != 0 ||
+        !lease.commit(chosen, next_round, next_round + 3) || lease.poisoned() || lease.active() ||
+        llama_memory_seq_pos_max(memory, sentinel) != sentinel_before) {
+        fprintf(stderr, "full path commit failed\n"); return 1;
+    }
+    committed.push_back(100);
+    committed.push_back(prompt.back());
+    committed.push_back(100);
+    common_batch full_probe(coupled);
+    full_probe.add(committed.back(), next_round + 3, 0, true);
+    if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, full_probe.get()) != 0) return 1;
+    llama_memory_clear(llama_get_memory(serial.get()), true);
+    for (size_t i = 0; i < committed.size(); ++i) {
+        committed_linear.clear();
+        committed_linear.add(committed[i], (llama_pos) i, 0, i + 1 == committed.size());
+        if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, committed_linear.get()) != 0) return 1;
+    }
+    committed_logits = llama_get_logits_ith(coupled, 0);
+    serial_logits = llama_get_logits_ith(serial.get(), -1);
+    if (!committed_logits || !serial_logits) return 1;
+    for (int k = 0; k < n_vocab; ++k) {
+        if (!std::isfinite(committed_logits[k]) || !std::isfinite(serial_logits[k]) ||
+            std::abs((double) committed_logits[k] - serial_logits[k]) > 0.05 + 0.005 * std::abs((double) serial_logits[k])) {
+            fprintf(stderr, "full committed prefix mismatch at token %d\n", k); return 1;
+        }
+    }
     printf("serial oracle passed: %d output rows, %zu candidates, max absolute logit difference %.8g\n", checked, plan.candidates.size(), worst);
     const int expected_outputs = 1 + (J - 1) * (int) plan.candidates.size() + W;
     return checked == expected_outputs && plan.window_rows.size() == W ? 0 : 1;
