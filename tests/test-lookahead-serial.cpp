@@ -17,7 +17,8 @@ int main(int argc, char ** argv) {
     common_init();
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) return 1;
     constexpr int W = 2, J = 3, G = 2;
-    params.n_parallel = W + G + 1;
+    params.n_parallel = 1;
+    params.n_seq_capacity = W + G + 1;
     params.kv_unified = true;
     params.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, J + 1);
     llama_backend_init();
@@ -25,6 +26,9 @@ int main(int argc, char ** argv) {
     llama_model * model = init->model();
     llama_context * coupled = init->context();
     if (!model || !coupled) { fprintf(stderr, "model/context initialization failed\n"); return 1; }
+    if (params.n_parallel != 1 || llama_n_seq_max(coupled) < W + G + 1) {
+        fprintf(stderr, "request slots and internal sequence capacity were not kept separate\n"); return 1;
+    }
     if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model) || llama_model_has_encoder(model)) {
         fprintf(stderr, "serial lookahead test currently requires a causal pure-attention model\n"); return 1;
     }

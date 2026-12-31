@@ -2391,6 +2391,24 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_server_sequence_capacity(testing & t) {
+    common_params params;
+    params.n_parallel = 2;
+    auto ordinary = common_context_params_to_llama(params);
+    t.assert_equal("default follows request slots", (uint32_t) 2, ordinary.n_seq_max);
+    params.n_seq_capacity = 1;
+    auto minimum = common_context_params_to_llama(params);
+    t.assert_equal("capacity cannot reduce request slots", (uint32_t) 2, minimum.n_seq_max);
+    params.n_seq_capacity = 9;
+    params.kv_unified = true;
+    auto extra = common_context_params_to_llama(params);
+    t.assert_equal("expanded context capacity", (uint32_t) 9, extra.n_seq_max);
+    t.assert_equal("request slots unchanged", (int32_t) 2, params.n_parallel);
+    t.assert_true("unified cache preserved", extra.kv_unified);
+    params.n_seq_capacity = 0;
+    t.assert_equal("zero resets to slots", (uint32_t) 2, common_context_params_to_llama(params).n_seq_max);
+}
+
 static void test_server_batch_memberships(testing & t) {
     server_batch batch;
     // Rendering only populates common_batch's mirror, so no model is required.
@@ -2618,6 +2636,7 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("server_sequence_capacity",         test_server_sequence_capacity);
     t.test("server_batch_memberships",         test_server_batch_memberships);
     t.test("server_lookahead_reference",       test_server_lookahead_reference);
     t.test("server_tokens",                   test_server_tokens);
