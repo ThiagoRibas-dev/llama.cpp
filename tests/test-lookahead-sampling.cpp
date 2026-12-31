@@ -8,6 +8,8 @@
 #include "../tools/server/server-lookahead.h"
 #include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-lookahead-sampling.h"
+#include "../tools/server/server-lookahead-round-batch.h"
+#include "../tools/server/server-lookahead-window-stage.h"
 
 #include <algorithm>
 #include <cmath>
@@ -87,14 +89,41 @@ int main(int argc, char ** argv) {
     auto memory = llama_get_memory(target);
     while (!stop) {
         if (!lease.acquire(memory)) { fprintf(stderr, "sequence lease acquisition failed\n"); return 1; }
-        const auto plan = state.plan(pending, pos, lease.ids());
-        server_batch combined;
-        combined.init(target, (int32_t) plan.rows.size(), llama_model_n_embd_inp(model));
-        for (const auto & row : plan.rows) {
-            if (!combined.add_shared(0, row.token, row.pos, row.seq_ids, row.output, false)) return 1;
+        if (rounds == 0) {
+            const auto before_cap = server_lookahead_context_capacity(target, llama_n_ctx_seq(target));
+            const auto before_pos = llama_memory_seq_pos_max(memory, 0);
+            const auto before_revision = state.get_revision();
+            const auto before_last = common_sampler_last(target_sampler.get());
+            {
+                server_lookahead_round_batch discarded_batch(target, llama_n_ctx_seq(target), state, pending, pos, lease);
+                if (discarded_batch.decode().state != server_lookahead_round_batch::status::ok) return 1;
+                server_lookahead_sampling discarded_sampler(target_sampler, params.sampling);
+                server_lookahead_window_stage discarded_window(state,
+                        server_lookahead_reference::estimated_payload_bytes(n_vocab, W, J, G));
+                (void) discarded_sampler.target(target, 0);
+                std::vector<llama_token> proposals;
+                for (const auto row : discarded_batch.plan().window_rows) {
+                    proposals.push_back(discarded_sampler.proposal(target, row));
+                }
+                discarded_window.advance(proposals, true);
+                if (state.get_revision() != before_revision || common_sampler_last(target_sampler.get()) != before_last) {
+                    fprintf(stderr, "discarded staged values changed live state\n"); return 1;
+                }
+            }
+            if (!lease.abort() || lease.active() || lease.poisoned() ||
+                    llama_memory_seq_pos_max(memory, 0) != before_pos || state.get_revision() != before_revision ||
+                    common_sampler_last(target_sampler.get()) != before_last ||
+                    server_lookahead_context_capacity(target, llama_n_ctx_seq(target)).kv_available_cells != before_cap.kv_available_cells ||
+                    !lease.acquire(memory)) {
+                fprintf(stderr, "discarded round did not restore live KV/sampler/window\n"); return 1;
+            }
         }
-        combined.render(0, combined.size());
-        if (llama_process(target, LLAMA_PROCESS_TYPE_DECODE, combined.view.get()) != 0) return 1;
+        server_lookahead_round_batch combined(target, llama_n_ctx_seq(target), state, pending, pos, lease);
+        const auto & plan = combined.plan();
+        if (combined.decode().state != server_lookahead_round_batch::status::ok) return 1;
+        const auto state_revision = state.get_revision();
+        const auto clone_budget = server_lookahead_reference::estimated_payload_bytes(n_vocab, W, J, G);
+        server_lookahead_window_stage window(state, clone_budget);
         // A discarded attempt must leave the live sampler unchanged.
         const auto before = common_sampler_last(target_sampler.get());
         {
@@ -190,11 +219,12 @@ int main(int argc, char ** argv) {
             stop = llama_vocab_is_eog(vocab, pending) || generated == limit;
             if (stop) break;
             verifier.accept(pending);
-            state.advance(pick.accepted == 0 ? proposals : std::vector<llama_token>{}, pick.accepted == 0);
+            window.advance(pick.accepted == 0 ? proposals : std::vector<llama_token>{}, pick.accepted == 0);
         }
-        if (common_sampler_last(target_sampler.get()) != before ||
+        if (common_sampler_last(target_sampler.get()) != before || state.get_revision() != state_revision ||
             !lease.commit(selected, pos, pos + round_tokens) || lease.poisoned() || lease.active() ||
-            !sampling.commit() || sampling.commit() || common_sampler_last(target_sampler.get()) != pending ||
+            !sampling.commit() || sampling.commit() || !window.commit() || window.commit() ||
+            common_sampler_last(target_sampler.get()) != pending ||
             common_sampler_last(serial_sampler.get()) != pending ||
             llama_perf_sampler(common_sampler_get(target_sampler.get())).n_sample != samples_before + round_tokens ||
             sampling.clone_time().count() < 0 || sampling.proposal_time().count() < 0) {

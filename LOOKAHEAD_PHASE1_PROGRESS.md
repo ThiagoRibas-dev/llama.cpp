@@ -269,3 +269,27 @@ Lookahead remains unintegrated into the server scheduler. Streaming, cancellatio
   accepted-round, KV-race, abort and long-prompt cases. The original temporary
   reproducer now fails compilation as intended. No production server mode or
   scheduler integration was added.
+
+## Staged reference-window groundwork
+
+- Added a single-use window stage which clones the reference state, applies
+  advances to the clone and publishes by no-throw swaps only if the live
+  revision is unchanged. Discard, invalid updates, stale revisions, empty
+  commits and repeated use have component coverage against an independent
+  window/plan oracle. The constructor requires an explicit conservative
+  logical clone-payload budget; this is **not** a process-memory cap and a
+  second full state may be resident until commit or discard.
+- Updated the real-model sampler test to combine the exclusive decode seam,
+  staged sampler and staged window. It tests a decoded round that is discarded
+  and whose lease is aborted, then reacquires and compares multiple rounds
+  against ordinary serial sampling, including penalty, forced-acceptance and
+  grammar/EOG fixtures. These are tests of isolated helpers, not HTTP tests.
+- This is **not** an atomic KV/sampler/window transaction: the test commits
+  them sequentially, and a production coordinator must prevent exposure until
+  all commits succeed and quarantine on a partial commit or backend failure.
+  It must also retain ownership/exclusivity, enforce real process memory
+  budgets, and implement stop, cancellation, streaming and scheduler rules.
+  No production caller or opt-in lookahead server mode was added.
+- CPU Qwen regressions: 14/14 selected CTests and 15/15 separate pinned-example
+  differential configurations passed. The latter checks the reference trace,
+  not the staged-window integration. No performance or GPU claim is made.

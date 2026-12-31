@@ -180,6 +180,8 @@ public:
     const std::vector<std::vector<llama_token>> & window() const { return levels; }
 
 private:
+    friend class server_lookahead_window_stage;
+
     void check_token(llama_token token) const {
         if (token < 0 || token >= vocab) {
             throw std::invalid_argument("lookahead token outside vocabulary");

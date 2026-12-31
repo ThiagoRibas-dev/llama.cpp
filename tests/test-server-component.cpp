@@ -9,6 +9,7 @@
 #include "../tools/server/server-lookahead.h"
 #include "../tools/server/server-lookahead-budget.h"
 #include "../tools/server/server-lookahead-round-batch.h"
+#include "../tools/server/server-lookahead-window-stage.h"
 #include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-lookahead-sampling.h"
 #include "../tools/server/server-queue.h"
@@ -45,6 +46,8 @@
 using lookahead_round = server_lookahead_round_batch;
 using lookahead_state = server_lookahead_reference;
 using lookahead_lease = server_lookahead_sequences;
+static_assert(!std::is_constructible<server_lookahead_window_stage, lookahead_state &&, uint64_t>::value,
+              "temporary window state must be rejected");
 static_assert(std::is_constructible<lookahead_round, llama_context *, int64_t, const lookahead_state &,
               llama_token, llama_pos, const lookahead_lease &>::value, "lvalue round must remain supported");
 static_assert(!std::is_constructible<lookahead_round, llama_context *, int64_t, lookahead_state &&,
@@ -2655,6 +2658,75 @@ static void test_server_batch_memberships(testing & t) {
     t.assert_equal("new row membership", (llama_seq_id) 3, batch.view.tokens[2].seq_id);
 }
 
+static void test_lookahead_window_stage(testing & t) {
+    constexpr int V = 320, W = 2, J = 3, G = 2;
+    const uint64_t budget = server_lookahead_reference::estimated_payload_bytes(V, W, J, G);
+    const std::vector<llama_seq_id> ids{0, 1, 2, 3, 4};
+    server_lookahead_reference state(V, W, J, G);
+    lookahead_oracle oracle(W, J, G);
+    auto matches = [&] {
+        for (llama_token k = 0; k < V; ++k) if (!oracle.matches(state, k, 10, ids)) return false;
+        return true;
+    };
+    t.assert_true("initial oracle", matches());
+    bool rejected = false;
+    try { server_lookahead_window_stage too_small(state, budget - 1); }
+    catch (const std::invalid_argument &) { rejected = true; }
+    t.assert_true("clone budget rejects before mutation", rejected && state.get_revision() == 0 && matches());
+    {
+        server_lookahead_window_stage discarded(state, budget);
+        discarded.advance({20, 21}, true);
+        t.assert_true("advance is staged", state.get_revision() == 0 && matches());
+    }
+    t.assert_true("discard preserves live state", state.get_revision() == 0 && matches());
+    {
+        server_lookahead_window_stage staged(state, budget);
+        staged.advance({20, 21}, true);
+        staged.advance({}, false);
+        t.assert_true("live unchanged before commit", state.get_revision() == 0 && matches());
+        t.assert_true("commit succeeds once", staged.commit() && !staged.commit());
+        oracle.advance({20, 21}, true);
+        oracle.advance({}, false);
+        t.assert_true("all committed plans match independent oracle", state.get_revision() == 2 && matches());
+        bool terminal = false;
+        try { staged.advance({}, false); } catch (const std::logic_error &) { terminal = true; }
+        t.assert_true("committed stage cannot advance", terminal);
+    }
+    {
+        const auto rev = state.get_revision();
+        server_lookahead_window_stage failed(state, budget);
+        failed.advance({22, 23}, true);
+        bool invalid = false;
+        try { failed.advance({V, 0}, true); } catch (const std::invalid_argument &) { invalid = true; }
+        t.assert_true("invalid update cannot commit partial state", invalid && !failed.commit() &&
+                state.get_revision() == rev && matches());
+    }
+    {
+        server_lookahead_window_stage old(state, budget);
+        server_lookahead_window_stage winner(state, budget);
+        old.advance({24, 25}, true);
+        winner.advance({26, 27}, true);
+        t.assert_true("winner commits", winner.commit());
+        oracle.advance({26, 27}, true);
+        t.assert_true("stale stage rejected", !old.commit() && !old.commit() && matches());
+    }
+    {
+        server_lookahead_window_stage old(state, budget);
+        state.advance({28, 29}, true);
+        oracle.advance({28, 29}, true);
+        bool stale = false;
+        try { old.advance({}, false); } catch (const std::logic_error &) { stale = true; }
+        t.assert_true("stale advance rejects and closes", stale && !old.commit() && matches());
+    }
+    {
+        const auto rev = state.get_revision();
+        const auto * data = state.window().data();
+        server_lookahead_window_stage empty(state, budget);
+        t.assert_true("empty stage leaves live storage and revision alone", empty.commit() &&
+                state.get_revision() == rev && state.window().data() == data && matches());
+    }
+}
+
 static void test_server_lookahead_reference(testing & t) {
     t.test("batch and window", [&](testing & t) {
         server_lookahead_reference state(320, 5, 4, 2);
@@ -2847,6 +2919,7 @@ int main(int argc, char ** argv) {
     t.test("server_sequence_capacity",         test_server_sequence_capacity);
     t.test("server_batch_memberships",         test_server_batch_memberships);
     t.test("server_lookahead_reference",       test_server_lookahead_reference);
+    t.test("lookahead_window_stage",            test_lookahead_window_stage);
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
