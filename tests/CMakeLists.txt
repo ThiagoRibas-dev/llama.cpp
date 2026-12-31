@@ -466,3 +466,6 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# Optional model-backed serial mask check; pass a compatible local GGUF with -m.
+llama_build(test-lookahead-serial.cpp)

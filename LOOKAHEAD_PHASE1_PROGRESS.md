@@ -2,7 +2,7 @@
 
 ## Baseline
 
-Worktree: `lookahead-speculative-decoding`, starting at `d70495042a9c58d1b9ff3a9b8c04db3fd465f24d` (code parent `719e022947a32afd969f72d85c3f580f0b31ccf2`). The earlier experimental checkout remains untouched. The phase 1 plan is currently untracked, as are the new helper and this progress note.
+Worktree: `lookahead-speculative-decoding`, starting at `d70495042a9c58d1b9ff3a9b8c04db3fd465f24d` (code parent `719e022947a32afd969f72d85c3f580f0b31ccf2`). The earlier experimental checkout remains untouched. The initial helper, plan, tests and this progress note were committed as `668761336bff3e0b5744717c025cb639359dfd1b`.
 
 Built the clean CPU `llama-server`, `llama-lookahead`, and `test-server-component` with CMake/Ninja Release, `GGML_NATIVE=OFF`, `GGML_OPENMP=OFF`, and `LLAMA_CURL=OFF`. A normal `/completion` request returned HTTP 200 and 16 tokens with `tiny-llama-8L.gguf`, a synthetic random-weight model (SHA-256 `97d954b75fe0fd454a95fd5bd2bc269a2799a901e40da2159e3819aa04a08c14`). The clean lookahead example also ran. With `-n 16`, that standalone example reported 17 predicted tokens; this confirms that server output-limit handling must not blindly reproduce the example's limit condition.
 
@@ -20,7 +20,7 @@ The initial planner rejects `J < 3`: inspection shows that the reference loop pr
 
 ## Remaining work
 
-Complete phase 1 WP2-WP6: allocate independent sequence IDs and output/batch capacity, integrate real server scheduling and sampler/stream handling, commit and safely clean the chosen path, gate unsupported settings, test errors and request isolation, investigate hybrid checkpoint semantics, and benchmark. Expand the new differential harness and randomized/adversarial tests, and add real model/backend coverage. Until then, **the requested port is incomplete and must not be presented as usable**. No changes have been committed or pushed in this worktree.
+Complete phase 1 WP2-WP6: allocate independent sequence IDs and output/batch capacity, integrate real server scheduling and sampler/stream handling, commit and safely clean the chosen path, gate unsupported settings, test errors and request isolation, investigate hybrid checkpoint semantics, and benchmark. Expand the new differential harness and randomized/adversarial tests, and add real model/backend coverage. Until then, **the requested port is incomplete and must not be presented as usable**. The initial helper was committed and pushed, but that does not make the server feature usable.
 
 ## Audit follow-up
 
@@ -31,3 +31,18 @@ Complete phase 1 WP2-WP6: allocate independent sequence IDs and output/batch cap
 - Added a model-independent candidate selector mirroring the reference's first-active-path selection and filtering. Scripted unit tests cover no match, partial and full matches, switching between matching candidates, an early stop and invalid rows. These do not establish real model/sampler behavior, KV commit, independent standalone trace parity, or server integration.
 - Added `tests/lookahead-reference-differential.py` and its test-only patch. On Linux with an existing shared-library build and local compatible GGUF, run `python3 tests/lookahead-reference-differential.py --build-dir build-phase1 --model /path/to/model.gguf`. It verifies the pinned example SHA-256, instruments a temporary copy and compares actual batch rows and candidate-selector picks against the example. Five W/J/G configurations passed with both ordinary and strongly biased greedy sampling on the synthetic fixture. This uses the example's own samples, and is not an independent target-logit or server correctness test; it is not part of automatic CTest because it requires a model, compiler and `patch`.
 - Current full component suite: 113 tests, 1,470 assertions, no failures. A separate synthetic helper/oracle exercise passed AddressSanitizer and UndefinedBehaviorSanitizer; it is not a sanitizer run of the server or full suite. No server code, HTTP integration, hybrid tests or performance benchmark were added.
+
+## Real-model serial-oracle batch
+
+The optional `test-lookahead-serial` executable derives each expected history from logical candidate/window state rather than the tested row memberships, then decodes each history token by token in a separate context and compares every output logit and greedy token with the coupled batch. It currently covers one round (`W=2, J=3, G=2`), one n-gram candidate, and five root/candidate/window output rows on pure-attention causal models. It does not test server scheduling, commit/cleanup, multiple rounds, hybrid state, all contexts or all backends. It is built when tests are enabled, but is not an unconditional CTest because it requires a local GGUF.
+
+Build and run, for example:
+
+```sh
+cmake --build build-phase1 --target test-lookahead-serial -j 2
+./build-phase1/bin/test-lookahead-serial -m /path/to/model.gguf -p 'The capital of France is' -c 512 -b 128 -ub 128 -t 2
+```
+
+The user-provided `unsloth/Qwen3-0.6B-GGUF` Q4_0 file had SHA-256 `33bcc57074ec7b6eada5a90651ee546ec0c2b271002c22baf9f1b2dd1e8f75cb`. Two prompts passed on the CPU build, checking five output rows each; the maximum observed absolute logit difference was zero in these runs. The small synthetic model also passed, with maximum difference `0.0069122314`; the test requires matching greedy tokens and `abs(diff) <= 0.05 + 0.005*abs(reference logit)`. A separately compiled, intentionally mutated Qwen batch failed the logit comparison, as expected. These are correctness checks, not representative performance results.
+
+The reference differential script also passed all five settings on Qwen in ordinary and strongly biased greedy modes. A normal unmodified server completion returned HTTP 200 and eight output tokens on this model. Neither validates a lookahead-enabled server, which still does not exist. Large downloaded model files may not persist in workspace snapshots; the download source and hash above allow them to be restored.
