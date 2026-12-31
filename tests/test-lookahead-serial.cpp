@@ -69,7 +69,8 @@ int main(int argc, char ** argv) {
     auto nonunified_params = serial_params;
     nonunified_params.kv_unified = false;
     std::unique_ptr<llama_context, decltype(&llama_free)> nonunified(llama_init_from_model(model, nonunified_params), llama_free);
-    if (!nonunified || server_lookahead_context_capacity(nonunified.get(), llama_n_ctx_seq(nonunified.get())).kv_available_known) {
+    if (!nonunified || llama_lookahead_context_supported(nonunified.get()) ||
+        server_lookahead_context_capacity(nonunified.get(), llama_n_ctx_seq(nonunified.get())).kv_available_known) {
         fprintf(stderr, "non-unified cache should be unknown\n"); return 1;
     }
     nonunified.reset();
@@ -367,7 +368,8 @@ int main(int argc, char ** argv) {
     // serial context so this does not corrupt the coupled-path fixture.
     llama_memory_seq_add(llama_get_memory(serial.get()), 0, 0, -1, 1);
     total = 77; free = 88;
-    if (llama_get_lookahead_kv_cells(serial.get(), &total, &free) || total != 77 || free != 88) {
+    if (llama_get_lookahead_kv_cells(serial.get(), &total, &free) || total != 77 || free != 88 ||
+        llama_lookahead_context_supported(serial.get())) {
         fprintf(stderr, "pending shift was not rejected\n"); return 1;
     }
     // Simulate loss of an existing prefix cell: abort must fail closed and

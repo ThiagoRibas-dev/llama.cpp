@@ -493,6 +493,14 @@ if (LLAMA_TESTS_HAVE_MTMD)
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -c 512 -b 128 -ub 128 -t 2)
         llama_test(test-lookahead-rounds NAME lookahead-model-rounds LABEL behavior
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 32 -c 512 -b 128 -ub 128 -t 2)
+        llama_test(test-lookahead-rounds NAME lookahead-model-round-kv-race LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 8 -c 512 -b 128 -ub 128 -t 2)
+        set_tests_properties(lookahead-model-round-kv-race PROPERTIES
+            ENVIRONMENT "LLAMA_LOOKAHEAD_RESOURCE_RACE=1")
+        llama_test(test-lookahead-rounds NAME lookahead-model-round-abort LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 8 -c 512 -b 128 -ub 128 -t 2)
+        set_tests_properties(lookahead-model-round-abort PROPERTIES
+            ENVIRONMENT "LLAMA_LOOKAHEAD_INJECT_ABORT=1")
         llama_test(test-lookahead-rounds NAME lookahead-model-rounds-accepted LABEL behavior
             ARGS -m "${LLAMA_LOOKAHEAD_TEST_MODEL}" -p "The capital of France is" -n 30 -c 512 -b 128 -ub 128 -t 2 -l 100+1000)
         llama_test(test-lookahead-sampling NAME lookahead-model-sampler LABEL behavior

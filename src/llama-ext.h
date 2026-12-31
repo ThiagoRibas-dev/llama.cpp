@@ -66,6 +66,10 @@ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 LLAMA_API bool llama_get_lookahead_kv_cells(
         const struct llama_context * ctx, uint32_t * total_cells, uint32_t * free_cells);
 
+// Conservative context/model-only gate for an exclusive text lookahead batch.
+// This is not a task, scheduler, lease, sampler-configuration, or lifecycle gate.
+LLAMA_API bool llama_lookahead_context_supported(const struct llama_context * ctx);
+
 // Context-thread snapshot; unchanged on failure. A later sampler attachment
 // invalidates it. Presence alone does not establish sampler compatibility.
 LLAMA_API bool llama_get_backend_sampler_presence(const struct llama_context * ctx, bool * present);

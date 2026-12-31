@@ -34,11 +34,16 @@ public:
     const std::vector<llama_seq_id> & ids() const { return ids_; }
     bool active() const { return memory_ != nullptr; }
     bool poisoned() const { return poisoned_; }
+    uint64_t generation() const { return generation_; }
+    bool owns(llama_memory_t memory) const { return memory && memory_ == memory && !poisoned_; }
+    bool owns(llama_memory_t memory, uint64_t generation) const {
+        return owns(memory) && generation == generation_;
+    }
 
     // Reject stale internal IDs before making any changes. Sequence copy has no
     // status return, so verify the copied position bounds and clean up on error.
     bool acquire(llama_memory_t memory) {
-        if (!memory || memory_ || poisoned_) return false;
+        if (!memory || memory_ || poisoned_ || generation_ == std::numeric_limits<uint64_t>::max()) return false;
         try {
             const llama_pos lo = llama_memory_seq_pos_min(memory, ids_[0]);
             const llama_pos hi = llama_memory_seq_pos_max(memory, ids_[0]);
@@ -47,6 +52,7 @@ public:
                 if (llama_memory_seq_pos_min(memory, ids_[i]) != -1 || llama_memory_seq_pos_max(memory, ids_[i]) != -1) return false;
             }
             memory_ = memory;
+            ++generation_; // never reuse a token, including after a partial acquire failure
             owner_min_ = lo;
             owner_max_ = hi;
             for (size_t i = 1; i < ids_.size(); ++i) {
@@ -162,6 +168,7 @@ private:
 
     std::vector<llama_seq_id> ids_;
     llama_memory_t memory_ = nullptr;
+    uint64_t generation_ = 0;
     int32_t first_verification_ = 0;
     llama_pos owner_min_ = -1;
     llama_pos owner_max_ = -1;

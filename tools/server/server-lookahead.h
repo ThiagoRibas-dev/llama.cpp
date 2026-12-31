@@ -74,6 +74,13 @@ public:
         }
     }
 
+    // Copies are independent snapshots; assignment and moves are disabled so
+    // a staged round cannot silently retain a reference to replaced state.
+    server_lookahead_reference(const server_lookahead_reference &) = default;
+    server_lookahead_reference & operator=(const server_lookahead_reference &) = delete;
+    server_lookahead_reference(server_lookahead_reference &&) = delete;
+    server_lookahead_reference & operator=(server_lookahead_reference &&) = delete;
+
     server_lookahead_plan plan(llama_token root, llama_pos pos, const std::vector<llama_seq_id> & seq_ids) const {
         check_token(root);
         const int64_t max_offset = std::max<int64_t>(ngram_size - 1, (int64_t) width + ngram_size - 3);
@@ -134,6 +141,8 @@ public:
                 check_token(token);
             }
         }
+        if (revision_ == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("lookahead state revision exhausted");
+        ++revision_; // invalidate staged rounds even if a later allocation fails
         const auto previous = levels[0];
         for (int32_t j = 0; j < ngram_size - 2; ++j) {
             levels[j] = levels[j + 1];
@@ -163,6 +172,11 @@ public:
         }
     }
 
+    uint64_t get_revision() const { return revision_; }
+    int32_t get_vocab_size() const { return vocab; }
+    int32_t get_width() const { return width; }
+    int32_t get_ngram_size() const { return ngram_size; }
+    int32_t get_max_ngrams() const { return max_ngrams; }
     const std::vector<std::vector<llama_token>> & window() const { return levels; }
 
 private:
@@ -176,6 +190,7 @@ private:
         return ((size_t) token * max_ngrams + ngram) * (ngram_size - 1) + offset;
     }
 
+    uint64_t revision_ = 0;
     int32_t vocab;
     int32_t width;
     int32_t ngram_size;

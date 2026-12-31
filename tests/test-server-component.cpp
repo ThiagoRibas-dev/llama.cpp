@@ -2521,6 +2521,10 @@ static void test_lookahead_rollback_failures(testing & t) {
         t.assert_true("abort", lease.abort() && !lease.active() && !lease.poisoned());
         t.assert_true("owner and sentinel restored", m.positions[0] == std::set<llama_pos>({0, 1, 2, 3}) && m.positions[5] == m.positions[0]);
         t.assert_true("temporary IDs cleared", m.seq_pos_max(1) == -1 && m.seq_pos_max(2) == -1 && m.seq_pos_max(3) == -1 && m.seq_pos_max(4) == -1);
+        const auto old_generation = lease.generation();
+        t.assert_true("reacquire uses new generation", lease.acquire(&m) && lease.generation() != old_generation &&
+                lease.owns(&m, lease.generation()) && !lease.owns(&m, old_generation));
+        t.assert_true("release reacquired lease", lease.abort());
     });
     t.test("owner rollback failure quarantines", [&](testing & t) {
         auto m = make_memory();

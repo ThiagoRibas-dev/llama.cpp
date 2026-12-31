@@ -5649,6 +5649,21 @@ bool llama_get_lookahead_kv_cells(const llama_context * ctx, uint32_t * total_ce
     return true;
 }
 
+bool llama_lookahead_context_supported(const llama_context * ctx) {
+    if (!ctx) return false;
+    const auto & model = ctx->get_model();
+    const auto & p = ctx->get_cparams();
+    if (model.no_alloc() || llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model) ||
+        llama_model_is_diffusion(&model) || llama_model_has_encoder(&model) || !llama_model_has_decoder(&model) ||
+        model.hparams.n_pos_per_embd() != 1 || p.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || !p.causal_attn ||
+        p.embeddings || p.embeddings_input_dev || p.embeddings_nextn || p.embeddings_nextn_dev ||
+        p.embeddings_layer_inp_dev || p.training || p.moe_random_routing || p.ctx_other || p.ctx_state_src ||
+        std::any_of(p.embeddings_layer_inp.begin(), p.embeddings_layer_inp.end(), [](bool value) { return value; }) ||
+        ctx->has_backend_samplers()) return false;
+    uint32_t total = 0, free = 0;
+    return llama_get_lookahead_kv_cells(ctx, &total, &free);
+}
+
 bool llama_get_backend_sampler_presence(const llama_context * ctx, bool * present) {
     if (!ctx || !present) return false;
     *present = ctx->has_backend_samplers();

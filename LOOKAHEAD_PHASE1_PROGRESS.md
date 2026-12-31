@@ -222,3 +222,32 @@ Lookahead remains unintegrated into the server scheduler. Streaming, cancellatio
 - Snapshots remain non-reserving. Server scheduler orchestration, exclusive ID
   leases at the integration site, request/stop/stream gates, lookahead HTTP
   parity, hybrid support and performance evidence remain outstanding.
+
+## Exclusive round submission seam (not server integration)
+
+- Added a standalone, single-use `server_lookahead_round_batch` that validates
+  and stages one whole reference plan as a shared-sequence batch, then
+  rechecks context eligibility, lease generation, reference-window revision,
+  append position, and resource preflight before one decode submission. It
+  cannot be used through this API to split, mix slots, or retry a round.
+- The conservative context/model gate rejects unsupported context modes and
+  attached backend samplers; it is **not** a task, sampler-configuration or
+  request-lifecycle gate. Lease generations prevent a staged submission from
+  being reused after an abort and reacquisition of the same IDs. Window
+  revisions likewise reject an intervening state advance.
+- This seam depends on caller-held context-thread exclusivity and on the
+  context, lease and reference state remaining alive; checks are snapshots,
+  not reservations or protection against concurrent mutation. The caller must
+  manage KV and sampler/window commit or rollback, output/stop handling and
+  cancellation. Decode failure/exception requires context quarantine. No
+  production caller or opt-in server mode was added.
+- CPU Qwen tests exercised ordinary and accepted multi-round greedy token
+  parity against an independent serial context, stale context/window/lease
+  rejection, post-staging KV exhaustion, and an injected CPU abort without
+  retry. These do not establish exact logit equivalence for every row, model,
+  batch shape or backend. 14/14 selected CTests passed; 15/15 combinations of
+  the separate pinned-reference differential passed; and the no-tools
+  `test-sampling` build/test passed. The differential checks the reference
+  planner/sampler trace and is not a server endpoint test.
+- Production scheduler ownership, fallbacks, sampler/stop/stream lifecycle,
+  lookahead HTTP parity and performance evidence remain outstanding.
