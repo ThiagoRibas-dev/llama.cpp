@@ -1,6 +1,7 @@
 #include "testing.h"
 #include "test-server-lookahead-oracle.h"
 
+#include "../tools/server/server-batch.h"
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
@@ -2390,6 +2391,48 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_server_batch_memberships(testing & t) {
+    server_batch batch;
+    // Rendering only populates common_batch's mirror, so no model is required.
+    batch.n_tokens_alloc = 5;
+    batch.n_seq_max = 8;
+    t.assert_true("normal row", batch.add(0, 10, 4, true, false));
+    t.assert_true("coupled row", batch.add_shared(0, 11, 5, {0, 2, 3}, true, false));
+    t.assert_true("owned row without owner membership", batch.add_shared(0, 12, 6, {2}, false, false));
+    t.assert_true("other slot", batch.add(1, 13, 4, false, false));
+    t.assert_true("reject duplicate", !batch.add_shared(0, 9, 1, {1, 1}, true, false));
+    t.assert_true("reject empty", !batch.add_shared(0, 9, 1, {}, true, false));
+    t.assert_true("reject out-of-range", !batch.add_shared(0, 9, 1, {8}, true, false));
+    t.assert_true("reject negative id", !batch.add_shared(0, 9, 1, {-1}, true, false));
+    t.assert_true("reject invalid owner", !batch.add_shared(8, 9, 1, {2}, true, false));
+    t.assert_true("reject too many memberships", !batch.add_shared(0, 9, 1, {0, 1, 2, 3, 4, 5, 6, 7, 0}, true, false));
+    t.assert_equal("failed adds are atomic", (int32_t) 4, batch.size());
+    batch.render(0, batch.size());
+    t.assert_equal("normal sequence", (llama_seq_id) 0, batch.view.tokens[0].seq_id);
+    t.assert_true("normal has no extra ids", batch.view.tokens[0].seq_ids_extra.empty());
+    t.assert_equal("coupled first sequence", (llama_seq_id) 0, batch.view.tokens[1].seq_id);
+    t.assert_true("coupled extra sequences", batch.view.tokens[1].seq_ids_extra == std::vector<llama_seq_id>({2, 3}));
+    t.assert_equal("owned internal sequence", (llama_seq_id) 2, batch.view.tokens[2].seq_id);
+    t.assert_true("output flags retained", batch.view.tokens[1].output && !batch.view.tokens[2].output);
+    batch.render(1, 2);
+    t.assert_equal("subbatch size", (int32_t) 2, batch.view.size());
+    t.assert_true("subbatch memberships", batch.view.tokens[0].seq_ids_extra == std::vector<llama_seq_id>({2, 3}));
+    batch.remove_slot(0, 0);
+    t.assert_equal("owner-scoped removal", (int32_t) 1, batch.size());
+    batch.render(0, 1);
+    t.assert_equal("other slot preserved", (llama_seq_id) 1, batch.view.tokens[0].seq_id);
+    batch.clear();
+    t.assert_equal("clear", (int32_t) 0, batch.size());
+    for (int i = 0; i < 5; ++i) t.assert_true("fill capacity", batch.add_shared(0, 20 + i, i, {2}, false, false));
+    t.assert_true("capacity enforced", !batch.add_shared(0, 30, 5, {2}, true, false));
+    batch.truncate(2);
+    t.assert_equal("truncate", (int32_t) 2, batch.size());
+    t.assert_true("add after truncate", batch.add_shared(0, 30, 2, {3}, true, false));
+    batch.render(0, 3);
+    t.assert_equal("truncated rows keep membership", (llama_seq_id) 2, batch.view.tokens[1].seq_id);
+    t.assert_equal("new row membership", (llama_seq_id) 3, batch.view.tokens[2].seq_id);
+}
+
 static void test_server_lookahead_reference(testing & t) {
     t.test("batch and window", [&](testing & t) {
         server_lookahead_reference state(320, 5, 4, 2);
@@ -2575,6 +2618,7 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("server_batch_memberships",         test_server_batch_memberships);
     t.test("server_lookahead_reference",       test_server_lookahead_reference);
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);

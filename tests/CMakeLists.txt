@@ -468,4 +468,4 @@ if (TARGET gguf-model-data)
 endif()
 
 # Optional model-backed serial mask check; pass a compatible local GGUF with -m.
-llama_build(test-lookahead-serial.cpp)
+llama_build(test-lookahead-serial.cpp LINK llama-common mtmd)

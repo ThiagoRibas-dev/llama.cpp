@@ -4,6 +4,7 @@
 #include "common.h"
 #include "llama.h"
 #include "../tools/server/server-lookahead.h"
+#include "../tools/server/server-batch.h"
 
 #include <algorithm>
 #include <cmath>
@@ -49,9 +50,15 @@ int main(int argc, char ** argv) {
     std::vector<llama_seq_id> ids{0, 1, 2, 3, 4};
     auto plan = state.plan(100, (llama_pos) prompt.size(), ids);
     if (plan.candidates.empty()) { fprintf(stderr, "candidate fixture is empty\n"); return 1; }
-    common_batch combined(coupled);
-    for (const auto & row : plan.rows) combined.add(row.token, row.pos, row.seq_ids, row.output);
-    if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, combined.get()) != 0) return 1;
+    server_batch combined;
+    combined.init(coupled, (int32_t) plan.rows.size(), llama_model_n_embd_inp(model));
+    for (const auto & row : plan.rows) {
+        if (!combined.add_shared(0, row.token, row.pos, row.seq_ids, row.output, false)) {
+            fprintf(stderr, "could not add server batch row\n"); return 1;
+        }
+    }
+    combined.render(0, combined.size());
+    if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, combined.view.get()) != 0) return 1;
 
     int checked = 0;
     double worst = 0.0;
