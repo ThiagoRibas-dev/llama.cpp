@@ -17,8 +17,8 @@ void llama_model_llama_loop::load_arch_hparams(llama_model_loader & ml) {
                 core_start, core_end, n_passes, n_phys));
     }
 
-    merge       = params.loop_kv_merge;
-    merge_decay = params.loop_kv_decay;
+    merge        = params.loop_kv_merge;
+    merge_decay  = params.loop_kv_decay;
     merge_renorm = params.loop_kv_renorm;
     hparams.loop_kv_merge = (uint8_t) merge;
 
@@ -45,33 +45,28 @@ void llama_model_llama_loop::load_arch_hparams(llama_model_loader & ml) {
     LLAMA_LOG_INFO("%s: llama_loop: layers [%u, %u) x %u passes, %zu cache slots\n",
             __func__, core_start, core_end, n_passes, n_slot);
 
-    // expand to the cache slots before load_tensors() allocates the layers and the memory
+    // expand to the cache slots and register layer_reuse so load_tensors() aliases weights and device splits
     hparams.n_layer_all = n_slot;
+    layer_reuse.reserve(n_slot - n_phys);
     for (int il = n_phys; il < (int) n_slot; ++il) {
-        const int p = layer_phys(il);
+        const uint32_t p = core_start + (il - n_phys) % (core_end - core_start);
+        layer_reuse.push_back(p);
         hparams.n_head_arr[il]        = hparams.n_head_arr[p];
         hparams.n_head_kv_arr[il]     = hparams.n_head_kv_arr[p];
         hparams.n_ff_arr[il]          = hparams.n_ff_arr[p];
         hparams.n_ff_exp_arr[il]      = hparams.n_ff_exp_arr[p];
         hparams.n_expert_used_arr[il] = hparams.n_expert_used_arr[p];
+        hparams.rope_pattern[il]      = hparams.rope_pattern[p];
         hparams.is_swa_impl[il]       = hparams.is_swa_impl[p];
         hparams.is_recr_impl[il]      = hparams.is_recr_impl[p];
     }
 }
 
-void llama_model_llama_loop::load_arch_tensors(llama_model_loader & ml) {
-    // the physical layers only; the cache slots were expanded in load_arch_hparams
-    llama_model_llama::load_arch_tensors(ml);
-}
-
-void llama_model_llama_loop::post_arch_tensors(llama_model_loader &) {
-    if (merge != LLAMA_LOOP_KV_MERGE_NONE) {
-        return; // one slot per physical layer, nothing to alias
+llama_rope_params llama_model_llama_loop::get_rope_params(const llama_cparams & cparams, int il) const {
+    if (il >= n_phys) {
+        il = layer_reuse[il - n_phys];
     }
-    // share the physical weights, each cache slot keeps its own KV cache
-    for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
-        layers[il] = layers[layer_phys(il)];
-    }
+    return llama_model::get_rope_params(cparams, il);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_llama_loop::build_arch_graph(const llm_graph_params & params) const {
@@ -115,8 +110,10 @@ llama_model_llama_loop::graph::graph(const llm_graph_params & params) : llm_grap
     // blend the K/V of a revisit into the cache cells that the earlier passes wrote in this graph:
     // merged = w_old*old + (1 - w_old)*new, optionally rescaled to the norm of the new rows.
     // the gather of the old values is expanded before the set_rows of build_attn, so it reads
-    // the previous-pass state; the cache keeps one slot per physical layer
-    auto merge_kv = [&](ggml_tensor * cur, ggml_tensor * idxs, ggml_tensor * storage, float w_old) {
+    // the previous-pass state (restoring primal scale and Hadamard basis before blending);
+    // the cache keeps one slot per physical layer
+    auto merge_kv = [&](ggml_tensor * cur, ggml_tensor * idxs, ggml_tensor * storage,
+            ggml_tensor * rot, ggml_tensor * scale, float w_old) {
         const int64_t n_embd_gqa = cur->ne[0]*cur->ne[1];
 
         ggml_tensor * s2 = storage->ne[2] > 1 ?
@@ -124,7 +121,18 @@ llama_model_llama_loop::graph::graph(const llm_graph_params & params) : llm_grap
             ggml_reshape_2d(ctx0, storage, n_embd_gqa, storage->ne[1]);
 
         ggml_tensor * old = ggml_get_rows(ctx0, s2, idxs); // [n_embd_gqa, n_tokens]
-        ggml_tensor * nw  = ggml_view_2d(ctx0, cur, n_embd_gqa, cur->ne[2], cur->nb[2], 0);
+        if (scale) {
+            old = ggml_mul(ctx0, old, scale);
+        }
+        if (rot) {
+            old = llama_mul_mat_hadamard(ctx0, old, rot);
+            old = ggml_reshape_2d(ctx0, old, n_embd_gqa, cur->ne[2]);
+        }
+
+        ggml_tensor * nw = ggml_view_2d(ctx0, cur, n_embd_gqa, cur->ne[2], cur->nb[2], 0);
+        if (nw->type != GGML_TYPE_F32) {
+            nw = ggml_cast(ctx0, nw, GGML_TYPE_F32);
+        }
 
         ggml_tensor * merged = ggml_add(ctx0,
                 ggml_scale(ctx0, old,      w_old),
@@ -158,12 +166,15 @@ llama_model_llama_loop::graph::graph(const llm_graph_params & params) : llm_grap
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     ggml_tensor * cur;
-    for (const auto & v : visits) {
+    for (size_t iv = 0; iv < visits.size(); ++iv) {
+        const auto & v = visits[iv];
         const int il = v.il;
         const int ip = v.ip;
         const auto & layer = model.layers[ip];
 
-        res->t_layer_inp[il] = inpL;
+        if (iv <= LLAMA_MAX_LAYERS) {
+            res->t_layer_inp[iv] = inpL;
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -196,19 +207,21 @@ llama_model_llama_loop::graph::graph(const llm_graph_params & params) : llm_grap
             if (v.pass > 0 && m.merge != LLAMA_LOOP_KV_MERGE_NONE) {
                 const float w_old = m.merge == LLAMA_LOOP_KV_MERGE_MEAN ?
                     float(v.pass)/float(v.pass + 1) : m.merge_decay;
-                Kcur = merge_kv(Kcur, inp_attn->get_k_idxs32(), inp_attn->mctx->get_k_storage(il), w_old);
-                Vcur = merge_kv(Vcur, inp_attn->get_v_idxs32(), inp_attn->mctx->get_v_storage(il), w_old);
+                Kcur = merge_kv(Kcur, inp_attn->get_k_idxs32(), inp_attn->mctx->get_k_storage(il),
+                        inp_attn->self_k_rot[il], inp_attn->mctx->get_k_scale(il), w_old);
+                Vcur = merge_kv(Vcur, inp_attn->get_v_idxs32(), inp_attn->mctx->get_v_storage(il),
+                        inp_attn->self_v_rot[il], inp_attn->mctx->get_v_scale(il), w_old);
             }
             cur = build_attn(inp_attn,
                     layer.wo, layer.wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
         }
-        if (&v == &visits.back() && inp_out_ids) {
+        if (iv + 1 == visits.size() && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        ggml_tensor * ffn_inp = build_add_act(cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
 
         // feed-forward network (non-MoE)
@@ -246,10 +259,12 @@ llama_model_llama_loop::graph::graph(const llm_graph_params & params) : llm_grap
                     il);
             cb(cur, "ffn_moe_out", il);
         }
-        cur = ggml_add(ctx0, cur, ffn_inp);
+        cur = build_add_act(cur, ffn_inp);
         cb(cur, "ffn_out", il);
 
-        cur = build_cvec(cur, il);
+        if (m.merge == LLAMA_LOOP_KV_MERGE_NONE || v.pass == 0) {
+            cur = build_cvec(cur, il);
+        }
         cb(cur, "l_out", il);
 
         // input for next layer

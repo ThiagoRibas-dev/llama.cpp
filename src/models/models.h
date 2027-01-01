@@ -174,9 +174,6 @@ struct llama_model_llama : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
-    // the layers stored in the file; a loop subclass expands the cache slots past this
-    virtual int n_layer_phys() const { return hparams.n_layer(); }
-
     template <bool embed>
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -216,20 +213,16 @@ struct llama_model_llama_embed : public llama_model_llama {
 struct llama_model_llama_loop : public llama_model_llama {
     llama_model_llama_loop(const struct llama_model_params & params) : llama_model_llama(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
-    void load_arch_tensors(llama_model_loader & ml) override;
-    void post_arch_tensors(llama_model_loader & ml) override;
 
-    int n_layer_phys() const override { return n_phys; }
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
 
-    int layer_phys(int il) const override {
-        return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
-    }
-
-    // the graph has one visit per cache slot, not one node set per file tensor; scale the
-    // per-tensor budget by the loop expansion so small files with deep loops stay within it
+    // the graph runs one visit per loop step (plus merge ops when KV merge is enabled), not one
+    // node set per file tensor; scale the per-tensor budget by the loop expansion so small files
+    // with deep loops stay within it
     uint32_t graph_nodes_per_tensor() const override {
-        const uint32_t n_slot = hparams.n_layer_all;
-        return n_phys ? 32 * ((n_slot + n_phys - 1) / n_phys) : 32;
+        const uint32_t n_visits = n_phys + (n_passes ? (n_passes - 1)*(core_end - core_start) : 0);
+        const uint32_t mult = n_phys ? (n_visits + n_phys - 1) / n_phys : 1;
+        return (merge != LLAMA_LOOP_KV_MERGE_NONE ? 48 : 32) * mult;
     }
 
     int      n_phys     = 0;
@@ -238,8 +231,8 @@ struct llama_model_llama_loop : public llama_model_llama {
     uint32_t n_passes   = 0;
     bool     varying    = false; // trained for a varying number of passes
 
-    enum llama_loop_kv_merge merge      = LLAMA_LOOP_KV_MERGE_NONE;
-    float                    merge_decay = 0.5f;
+    enum llama_loop_kv_merge merge        = LLAMA_LOOP_KV_MERGE_NONE;
+    float                    merge_decay  = 0.5f;
     bool                     merge_renorm = false;
 
     struct graph : public llm_graph_context {
@@ -2899,7 +2892,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void post_arch_tensors(llama_model_loader & ml) override;
 
     int n_layer_phys() const override { return n_phys; }
-    int layer_phys(int il) const override;
+    int layer_phys(int il) const;
 
     int      n_phys     = 0;
     uint32_t core_start = 0;

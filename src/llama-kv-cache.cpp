@@ -3512,12 +3512,12 @@ void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
 }
 
 void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
-    kv->set_input_k_idxs(dst, ubatch, sinfos[i_cur]);}
+    kv->set_input_k_idxs(dst, ubatch, sinfos[i_cur]);
+}
 
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
-
 
 void llama_kv_cache_context::set_input_k_idxs32(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_k_idxs32(dst, ubatch, sinfos[i_cur]);
@@ -3526,6 +3526,7 @@ void llama_kv_cache_context::set_input_k_idxs32(ggml_tensor * dst, const llama_u
 void llama_kv_cache_context::set_input_v_idxs32(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs32(dst, ubatch, sinfos[i_cur]);
 }
+
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
 }

@@ -1224,13 +1224,15 @@ static void test_llama_loop_merge(struct gguf_context * gguf_ctx, const size_t s
         bool  renorm;
         ggml_type type_k;
         ggml_type type_v;
+        ggml_type type_act;
     };
     const std::vector<merge_cfg> modes = {
-        {"mean",          LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false, GGML_TYPE_F32,  GGML_TYPE_F32 },
-        {"ema",           LLAMA_LOOP_KV_MERGE_EMA,  0.5f, false, GGML_TYPE_F32,  GGML_TYPE_F32 },
-        {"ema decay 0.9", LLAMA_LOOP_KV_MERGE_EMA,  0.9f, false, GGML_TYPE_F32,  GGML_TYPE_F32 },
-        {"mean renorm",   LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, true,  GGML_TYPE_F32,  GGML_TYPE_F32 },
-        {"mean q8_0 kv",  LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+        {"mean",          LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false, GGML_TYPE_F32,  GGML_TYPE_F32,  GGML_TYPE_F32 },
+        {"ema",           LLAMA_LOOP_KV_MERGE_EMA,  0.5f, false, GGML_TYPE_F32,  GGML_TYPE_F32,  GGML_TYPE_F32 },
+        {"ema decay 0.9", LLAMA_LOOP_KV_MERGE_EMA,  0.9f, false, GGML_TYPE_F32,  GGML_TYPE_F32,  GGML_TYPE_F32 },
+        {"mean renorm",   LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, true,  GGML_TYPE_F32,  GGML_TYPE_F32,  GGML_TYPE_F32 },
+        {"mean q8_0 kv",  LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32 },
+        {"mean bf16 act", LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false, GGML_TYPE_F32,  GGML_TYPE_F32,  GGML_TYPE_BF16},
     };
 
     // the fixture loops one layer twice; a second gguf with count 3 gives the running mean a
@@ -1240,13 +1242,19 @@ static void test_llama_loop_merge(struct gguf_context * gguf_ctx, const size_t s
         gguf_set_val_u32(gguf_ctx, kv_count.c_str(), n);
     };
 
-    auto run_mode = [&](const enum llama_loop_kv_merge merge, const float decay, const bool renorm) {
+    auto run_mode = [&](const enum llama_loop_kv_merge merge, const float decay, const bool renorm,
+            const ggml_type type_k = GGML_TYPE_F32, const ggml_type type_v = GGML_TYPE_F32,
+            const ggml_type type_act = GGML_TYPE_F32) {
         llama_model_ptr model = get_model(gguf_ctx, nullptr, seed, stdev, {},
                 LLAMA_SPLIT_MODE_LAYER, nullptr, true, false, merge, decay, renorm);
+        GGML_ASSERT((uint32_t) llama_model_n_layer(model.get()) == llama_model_n_layer_offload(model.get()));
         llama_context_params ctx_params = llama_context_default_params();
         ctx_params.n_ctx     = 0;
         ctx_params.n_threads = 4;
         ctx_params.n_threads_batch = 4;
+        ctx_params.type_k    = type_k;
+        ctx_params.type_v    = type_v;
+        ctx_params.type_act  = type_act;
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
         if (!lctx) {
@@ -1266,7 +1274,7 @@ static void test_llama_loop_merge(struct gguf_context * gguf_ctx, const size_t s
         const auto & m = modes[i];
         n_tests++;
         try {
-            logits_by_mode[i] = run_mode(m.merge, m.decay, m.renorm);
+            logits_by_mode[i] = run_mode(m.merge, m.decay, m.renorm, m.type_k, m.type_v, m.type_act);
             LOG_INF("%s: llama_loop merge '%s' ok\n", __func__, m.name);
         } catch (const std::exception & err) {
             LOG_ERR("%s: llama_loop merge '%s' failed: %s\n", __func__, m.name, err.what());
@@ -1275,20 +1283,23 @@ static void test_llama_loop_merge(struct gguf_context * gguf_ctx, const size_t s
     }
 
     // with one revisit the running mean blends with w_old = 1/2, which equals the ema default decay,
-    // so mean and ema must agree exactly here; a third pass separates them
+    // so mean and ema must agree exactly here; a third pass separates them, and a deep pass checks the
+    // graph node budget when n_layer_all stays at n_phys
     std::vector<float> logits_mean3, logits_ema3;
     try {
         set_loop_count(3);
         logits_mean3 = run_mode(LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, false);
         logits_ema3  = run_mode(LLAMA_LOOP_KV_MERGE_EMA,  0.5f, false);
+        set_loop_count(8);
+        (void) run_mode(LLAMA_LOOP_KV_MERGE_MEAN, 0.5f, true);
     } catch (const std::exception & err) {
-        LOG_ERR("%s: llama_loop merge with loop.count 3 failed: %s\n", __func__, err.what());
+        LOG_ERR("%s: llama_loop merge with multi-pass loop.count failed: %s\n", __func__, err.what());
         n_failed++;
     }
     set_loop_count(2);
 
     // the modes and their knobs must change the output, otherwise the parameters do not reach the graph
-    const std::pair<size_t, size_t> must_differ[] = {{1, 2}, {0, 3}};
+    const std::pair<size_t, size_t> must_differ[] = {{1, 2}, {0, 3}, {0, 4}};
     for (const auto & [a, b] : must_differ) {
         n_tests++;
         if (logits_by_mode[a].empty() || logits_by_mode[b].empty()) {
@@ -1303,6 +1314,21 @@ static void test_llama_loop_merge(struct gguf_context * gguf_ctx, const size_t s
                     __func__, modes[a].name, modes[b].name);
         } else {
             LOG_INF("%s: llama_loop merge '%s' vs '%s' differ, nmse %.3e\n", __func__, modes[a].name, modes[b].name, d);
+        }
+    }
+
+    // quantized Q8_0 KV (with Hadamard rotation) must stay close to F32 KV
+    n_tests++;
+    if (logits_by_mode[0].empty() || logits_by_mode[4].empty()) {
+        n_failed++;
+        LOG_ERR("%s: llama_loop merge 'mean' vs 'mean q8_0 kv' missing a result\n", __func__);
+    } else {
+        const double d = nmse(logits_by_mode[0], logits_by_mode[4]);
+        if (d > 1e-2) {
+            n_failed++;
+            LOG_ERR("%s: llama_loop merge 'mean q8_0 kv' drifted from F32, nmse %.3e\n", __func__, d);
+        } else {
+            LOG_INF("%s: llama_loop merge 'mean q8_0 kv' vs F32 nmse %.3e\n", __func__, d);
         }
     }
 
@@ -1924,6 +1950,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (arch == LLM_ARCH_GLM_LOOP) {
                             GGML_ASSERT(llama_model_n_layer(model_and_ctx_cpu.first.get()) == 7);
                             GGML_ASSERT(llama_model_n_layer_offload(model_and_ctx_cpu.first.get()) == 5);
+                        }
+                        if (arch == LLM_ARCH_LLAMA_LOOP) {
+                            GGML_ASSERT(llama_model_n_layer(model_and_ctx_cpu.first.get()) == 3);
+                            GGML_ASSERT(llama_model_n_layer_offload(model_and_ctx_cpu.first.get()) == 2);
                         }
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
