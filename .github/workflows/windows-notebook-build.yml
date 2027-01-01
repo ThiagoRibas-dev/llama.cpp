@@ -25,6 +25,8 @@ jobs:
     env:
       SOURCE_REF: ${{ inputs.source_ref }}
       FORCE_MMQ: ${{ inputs.force_mmq && 'ON' || 'OFF' }}
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: time_macros
     steps:
       # The setup action comes from the revision containing THIS workflow,
       # not the user-selected source ref, which may be an older revision.
@@ -58,6 +60,13 @@ jobs:
           }
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { throw 'Ninja not found on PATH' }
 
+      - name: Set up ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: windows-notebook-sm86-cuda13.5-mmq-${{ env.FORCE_MMQ }}
+          evict-old-files: 7d
+          max-size: "2G"
+
       - name: Configure and build
         shell: cmd
         run: |
@@ -89,7 +98,8 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF ^
             -DLLAMA_BUILD_BORINGSSL=ON
           if errorlevel 1 exit /b 1
-          cmake --build build --config Release --parallel 3
+          cmake --build build --config Release --parallel %NUMBER_OF_PROCESSORS% ^
+            --target llama-server llama-cli llama-bench llama-cvector-generator
           if errorlevel 1 exit /b 1
 
       - name: Stage and verify files
