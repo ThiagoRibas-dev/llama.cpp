@@ -92,9 +92,14 @@ struct server_model_meta {
     bool hidden = false; // hidden from GET /models, but still accept if requested
     json architecture = server_model_architecture_json(false, false, false, {"text"});
     uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
+    bool has_encoder  = false;
+    bool has_decoder  = true;
     bool is_enc_dec   = false;
     bool is_recurrent = false;
     bool is_hybrid    = false;
+    bool is_diffusion = false;
+    bool is_draft     = false;
+    bool has_decision = false;
 
     // only populated with --models-memory-margin, see server_models_sched
     server_model_memory_info memory = {};

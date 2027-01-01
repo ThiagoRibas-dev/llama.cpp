@@ -520,9 +520,14 @@ void server_model_meta::update_caps(const common_params & base) {
         const bool can_chat = !gen_audio || info.has_chat_tmpl;
         output_modalities = server_model_output_modalities(info.decision_type, can_chat, gen_audio);
         n_ctx_train       = info.n_ctx_train;
+        has_encoder       = info.has_encoder;
+        has_decoder       = info.has_decoder;
         is_enc_dec        = info.is_enc_dec;
         is_recurrent      = info.is_recurrent;
         is_hybrid         = info.is_hybrid;
+        is_diffusion      = info.is_diffusion;
+        is_draft          = info.is_draft;
+        has_decision      = info.decision_type != COMMON_DECISION_TYPE_NONE && info.decision_type != COMMON_DECISION_TYPE_UNKNOWN;
     }
 
     // offline discovery cannot see video; a loaded model reports it
@@ -2549,7 +2554,8 @@ static uint32_t resolve_slot_context_length(const server_model_meta & meta, cons
     }
 
     if (lookahead_enabled) {
-        if (meta.is_enc_dec || meta.is_recurrent || meta.is_hybrid) {
+        if (meta.has_encoder || !meta.has_decoder || meta.is_enc_dec ||
+                meta.is_recurrent || meta.is_hybrid || meta.is_diffusion || meta.is_draft || meta.has_decision) {
             return 0;
         }
         if (n_parallel < 0) {

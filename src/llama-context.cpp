@@ -5780,8 +5780,7 @@ bool llama_lookahead_context_supported(const llama_context * ctx) {
     if (!ctx) return false;
     const auto & model = ctx->get_model();
     const auto & p = ctx->get_cparams();
-    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH ||
-        model.arch == LLM_ARCH_HY_V4_NEXT_DFLY || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+    if (llm_arch_is_draft(model.arch)) {
         return false;
     }
     if (model.no_alloc() || llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model) ||

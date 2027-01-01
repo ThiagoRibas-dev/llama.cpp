@@ -47,6 +47,14 @@ LLAMA_API bool llama_arch_is_recurrent(llm_arch arch);
 
 LLAMA_API bool llama_arch_is_hybrid(llm_arch arch);
 
+LLAMA_API bool llama_arch_is_diffusion(llm_arch arch);
+
+LLAMA_API bool llama_arch_is_draft(llm_arch arch);
+
+LLAMA_API bool llama_arch_has_encoder(llm_arch arch);
+
+LLAMA_API bool llama_arch_has_decoder(llm_arch arch);
+
 // TODO: remove this soon when mtmd moves into libllama
 // copy n_tokens rows from a contiguous F32 tensor [n_embd, n_rows], starting at offset
 // src must be ready to read and can be freed on return. Set positions separately
@@ -70,19 +78,19 @@ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 // untouched on failure. Context-thread only: this is NOT a reservation and
 // cannot guarantee that a later decode succeeds.
 LLAMA_API bool llama_get_lookahead_kv_cells(
-        const struct llama_context * ctx, uint32_t * total_cells, uint32_t * free_cells);
+        const llama_context * ctx, uint32_t * total_cells, uint32_t * free_cells);
 
 // Conservative context/model-only gate for an exclusive text lookahead batch.
 // This is not a task, scheduler, lease, sampler-configuration, or lifecycle gate.
-LLAMA_API bool llama_lookahead_context_supported(const struct llama_context * ctx);
+LLAMA_API bool llama_lookahead_context_supported(const llama_context * ctx);
 
 // Context-thread snapshot; unchanged on failure. A later sampler attachment
 // invalidates it. Presence alone does not establish sampler compatibility.
-LLAMA_API bool llama_get_backend_sampler_presence(const struct llama_context * ctx, bool * present);
+LLAMA_API bool llama_get_backend_sampler_presence(const llama_context * ctx, bool * present);
 
 // Effective context output limits after default resolution.
 LLAMA_API bool llama_get_output_limits(
-        const struct llama_context * ctx, uint32_t * total, uint32_t * per_seq);
+        const llama_context * ctx, uint32_t * total, uint32_t * per_seq);
 
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).

@@ -1269,11 +1269,14 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
-    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
-
     const llm_arch arch_enum = llama_arch_from_string(arch);
+    info.has_encoder  = llama_arch_has_encoder(arch_enum);
+    info.has_decoder  = llama_arch_has_decoder(arch_enum);
+    info.is_enc_dec   = info.has_encoder && info.has_decoder && !llama_arch_is_draft(arch_enum);
     info.is_recurrent = llama_arch_is_recurrent(arch_enum);
     info.is_hybrid    = llama_arch_is_hybrid(arch_enum);
+    info.is_diffusion = llama_arch_is_diffusion(arch_enum);
+    info.is_draft     = llama_arch_is_draft(arch_enum);
 
     return info;
 }

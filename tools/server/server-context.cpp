@@ -94,10 +94,8 @@ bool server_prepare_lookahead_params(common_params & params) {
         SRV_ERR("invalid lookahead dimensions (W=%d, J=%d, G=%d)\n", w, j, g);
         return false;
     }
-    if (params.n_parallel < 0) {
-        params.n_parallel = 1;
-    }
-    if (params.n_parallel != 1) {
+    const int32_t eff_parallel = params.n_parallel < 0 ? 1 : params.n_parallel;
+    if (eff_parallel != 1) {
         SRV_ERR("lookahead reference mode requires --parallel 1 (got %d)\n", params.n_parallel);
         return false;
     }
@@ -105,7 +103,6 @@ bool server_prepare_lookahead_params(common_params & params) {
         SRV_ERR("%s", "lookahead reference mode requires --kv-unified (--no-kv-unified is unsupported)\n");
         return false;
     }
-    params.kv_unified = true;
 
     const bool has_linear_spec = params.speculative.has_dft() ||
         params.speculative.has_synth() ||
@@ -145,8 +142,13 @@ bool server_prepare_lookahead_params(common_params & params) {
             SRV_ERR("%s", "lookahead reference mode is unsupported on recurrent and hybrid attention/recurrent models\n");
             return false;
         }
-        if (info.is_enc_dec) {
-            SRV_ERR("%s", "lookahead reference mode is unsupported on encoder-decoder models\n");
+        if (info.has_encoder || !info.has_decoder || info.is_enc_dec) {
+            SRV_ERR("%s", "lookahead reference mode is unsupported on encoder and encoder-decoder models\n");
+            return false;
+        }
+        if (info.is_diffusion || info.is_draft ||
+                (info.decision_type != COMMON_DECISION_TYPE_NONE && info.decision_type != COMMON_DECISION_TYPE_UNKNOWN)) {
+            SRV_ERR("%s", "lookahead reference mode is unsupported for this model architecture\n");
             return false;
         }
     }
@@ -164,6 +166,8 @@ bool server_prepare_lookahead_params(common_params & params) {
                 batch_needed, batch_needed, params.n_batch, params.n_ubatch);
         return false;
     }
+    params.n_parallel            = eff_parallel;
+    params.kv_unified            = true;
     params.n_seq_capacity        = std::max(params.n_seq_capacity, seq_needed);
     params.n_outputs_max         = std::max({params.n_outputs_max, params.n_seq_capacity, outputs_needed});
     params.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, outputs_per_seq_needed);

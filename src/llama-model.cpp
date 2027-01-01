@@ -3791,20 +3791,11 @@ uint64_t llama_model_n_params(const llama_model * model) {
 }
 
 bool llama_model_has_encoder(const llama_model * model) {
-    switch (model->arch) {
-        case LLM_ARCH_T5:
-        case LLM_ARCH_T5ENCODER:
-        case LLM_ARCH_COHERE_ASR_V2:
-        case LLM_ARCH_EAGLE3:    return true;
-        default:                 return false;
-    }
+    return llm_arch_has_encoder(model->arch);
 }
 
 bool llama_model_has_decoder(const llama_model * model) {
-    switch (model->arch) {
-        case LLM_ARCH_T5ENCODER: return false;
-        default:                 return true;
-    }
+    return llm_arch_has_decoder(model->arch);
 }
 
 llama_token llama_model_decoder_start_token(const llama_model * model) {

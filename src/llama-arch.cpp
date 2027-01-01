@@ -1616,6 +1616,39 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
     }
 }
 
+bool llm_arch_is_draft(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_EAGLE3:
+        case LLM_ARCH_DFLASH:
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool llm_arch_has_encoder(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_T5:
+        case LLM_ARCH_T5ENCODER:
+        case LLM_ARCH_COHERE_ASR_V2:
+        case LLM_ARCH_EAGLE3:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool llm_arch_has_decoder(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_T5ENCODER:
+            return false;
+        default:
+            return true;
+    }
+}
+
 bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_KIMI_K3:
@@ -1799,4 +1832,20 @@ bool llama_arch_is_recurrent(llm_arch arch) {
 
 bool llama_arch_is_hybrid(llm_arch arch) {
     return llm_arch_is_hybrid(arch);
+}
+
+bool llama_arch_is_diffusion(llm_arch arch) {
+    return llm_arch_is_diffusion(arch);
+}
+
+bool llama_arch_is_draft(llm_arch arch) {
+    return llm_arch_is_draft(arch);
+}
+
+bool llama_arch_has_encoder(llm_arch arch) {
+    return llm_arch_has_encoder(arch);
+}
+
+bool llama_arch_has_decoder(llm_arch arch) {
+    return llm_arch_has_decoder(arch);
 }

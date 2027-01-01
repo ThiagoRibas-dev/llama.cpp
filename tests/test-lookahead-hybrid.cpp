@@ -1,6 +1,5 @@
-// WP5.B hybrid & recurrent memory feasibility, checkpoint-and-replay,
-// independent-chain single-ubatch verification, sibling-perturbation, and
-// serial per-history oracle suite.
+// Hybrid and recurrent memory checkpoint-and-replay, independent-chain
+// single-ubatch verification, sibling-perturbation, and serial-oracle suite.
 //
 // Exercises llama_memory_hybrid (e.g. granitehybrid, qwen35, lfm2),
 // llama_memory_hybrid_iswa (e.g. lfm3, both compact SWA and --swa-full), and
@@ -12,7 +11,6 @@
 #include "../src/llama-ext.h"
 #include "../tools/server/server-lookahead.h"
 #include "../tools/server/server-lookahead-budget.h"
-#include "../tools/server/server-lookahead-sequences.h"
 
 #include <algorithm>
 #include <chrono>
@@ -31,8 +29,10 @@ struct ubatch_counter {
     int ubatches = 0;
 };
 
-static bool count_ubatch_cb(struct ggml_tensor * t, bool ask, void * user_data) {
-    if (!ask && t && t->op == GGML_OP_GET_ROWS && t->src[1] && std::strcmp(t->src[1]->name, "inp_tokens") == 0) {
+static bool count_ubatch_cb(ggml_tensor * t, bool ask, void * user_data) {
+    if (!ask && t && t->op == GGML_OP_GET_ROWS &&
+            t->src[0] && std::strcmp(t->src[0]->name, "token_embd.weight") == 0 &&
+            t->src[1] && std::strcmp(t->src[1]->name, "inp_tokens") == 0) {
         static_cast<ubatch_counter *>(user_data)->ubatches += 1;
     }
     return true;
@@ -58,6 +58,56 @@ static llama_token pick_non_eog(const llama_vocab * vocab, int n_vocab, int seed
         }
     }
     return 0;
+}
+
+// Flushes the initial {100 + i} window in `state` with verified non-EOG tokens
+// and seeds `target_candidates` (<= W and <= G) distinct non-EOG continuations
+// under `out_root`.
+static bool seed_reference_candidates(
+        server_lookahead_reference & state,
+        const llama_vocab * vocab,
+        int n_vocab,
+        int target_candidates,
+        llama_token & out_root) {
+    const int W = state.get_width();
+    const int J = state.get_ngram_size();
+    const int G = state.get_max_ngrams();
+    if (target_candidates < 0 || target_candidates > W || target_candidates > G) {
+        return false;
+    }
+    std::vector<llama_token> safe;
+    safe.reserve(n_vocab);
+    for (int t = 0; t < n_vocab; ++t) {
+        if (!llama_vocab_is_eog(vocab, (llama_token) t) && (t < 100 || t >= 100 + W)) {
+            safe.push_back((llama_token) t);
+        }
+    }
+    if ((int) safe.size() < 2 + W) {
+        return false;
+    }
+    out_root = safe[0];
+    const llama_token filler = safe[1];
+    const size_t n_pool = safe.size() - 2;
+
+    const std::vector<llama_token> flush_row(W, filler);
+    for (int step = 0; step < J - 1; ++step) {
+        state.advance(flush_row, true);
+    }
+
+    std::vector<llama_token> key_row(W, filler);
+    for (int f = 0; f < target_candidates; ++f) {
+        key_row[f] = out_root;
+    }
+    state.advance(key_row, true);
+
+    for (int step = 0; step < J - 1; ++step) {
+        std::vector<llama_token> cont_row(W);
+        for (int f = 0; f < W; ++f) {
+            cont_row[f] = safe[2 + ((size_t) f + (size_t) step * 17) % n_pool];
+        }
+        state.advance(cont_row, true);
+    }
+    return true;
 }
 
 struct logit_cmp {
@@ -316,7 +366,7 @@ int main(int argc, char ** argv) {
 
     // -------------------------------------------------------------------------
     // Suite 2: Linear speculation control + LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
-    //          checkpoint-and-replay parity (WP5.B Item 1)
+    //          checkpoint-and-replay parity
     // -------------------------------------------------------------------------
     size_t partial_ckpt_short = 0, full_ckpt_short = 0;
     size_t partial_ckpt_long  = 0, full_ckpt_long  = 0;
@@ -351,9 +401,9 @@ int main(int argc, char ** argv) {
         full_ckpt_long    = llama_state_seq_get_size_ext(lin.get(), 0, 0);
 
         if (is_hybrid && n_swa == 0) {
-            // On llama_memory_hybrid (non-SWA), PARTIAL_ONLY skips mem_attn completely:
-            // size must be strictly smaller than full state and identical across prompt lengths,
-            // while full state grows with prompt length!
+            // On llama_memory_hybrid (non-SWA), PARTIAL_ONLY skips mem_attn:
+            // size must be smaller than full state and constant across prompt lengths,
+            // while full state grows with prompt length.
             if (partial_ckpt_short != partial_ckpt_long || partial_ckpt_long >= full_ckpt_long ||
                     full_ckpt_short >= full_ckpt_long) {
                 fprintf(stderr, "unexpected PARTIAL_ONLY scaling on non-SWA hybrid '%s': short=%zu/%zu long=%zu/%zu\n",
@@ -361,7 +411,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         } else if (is_hybrid && n_swa > 0 && !params.swa_full && (int) prompt.size() > n_swa) {
-            // On compact llama_memory_hybrid_iswa past n_swa, PARTIAL_ONLY excludes kv_base!
+            // On compact llama_memory_hybrid_iswa past n_swa, PARTIAL_ONLY excludes kv_base.
             if (partial_ckpt_long >= full_ckpt_long || full_ckpt_short >= full_ckpt_long) {
                 fprintf(stderr, "expected PARTIAL_ONLY (%zu) < full (%zu) on compact hybrid_iswa '%s'\n",
                         partial_ckpt_long, full_ckpt_long, arch_name.c_str());
@@ -426,11 +476,11 @@ int main(int argc, char ** argv) {
         }
         for (int step = 0; step < 4; ++step) {
             const auto cmp = compare_logits(llama_get_logits_ith(lin.get(), -1),
-                                            llama_get_logits_ith(serial.get(), -1), n_vocab);
+                                            llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
             worst_linear_diff = std::max(worst_linear_diff, cmp.max_abs_diff);
             if (!cmp.ok) {
-                fprintf(stderr, "Suite 2 continuation mismatch at step %d on '%s' (max_diff=%.8g, got=%d, exp=%d)\n",
-                        step, arch_name.c_str(), cmp.max_abs_diff, cmp.actual_best, cmp.expected_best);
+                fprintf(stderr, "Suite 2 continuation mismatch at step %d on '%s' (max_diff=%.8g, cos=%.8f, got=%d, exp=%d)\n",
+                        step, arch_name.c_str(), cmp.max_abs_diff, cmp.cos_sim, cmp.actual_best, cmp.expected_best);
                 return 1;
             }
             const llama_token next_tok = pick_non_eog(vocab, n_vocab, cmp.expected_best);
@@ -449,7 +499,6 @@ int main(int argc, char ** argv) {
     // -------------------------------------------------------------------------
     // Suite 3: Mode 1 coupled Jacobi + candidate batch vs serial per-history
     //          oracle, split_equal ubatch shattering, and commit/abort paths
-    //          (WP5.B Item 2)
     // -------------------------------------------------------------------------
     int coupled_ubatches_342 = 0;
     int coupled_ubatches_15515 = 0;
@@ -460,7 +509,7 @@ int main(int argc, char ** argv) {
         ubatch_counter ucnt;
         auto cp = base_cp;
         cp.n_seq_max = 1 + W + G;
-        // Request n_rs_seq = J to prove coupled 1-token ubatches still leave cell.rs_max == 0!
+        // Request n_rs_seq = J so candidate-ubatch rollback behavior can be verified directly.
         cp.n_rs_seq = J;
         cp.swa_full = params.swa_full;
         cp.cb_eval = count_ubatch_cb;
@@ -473,8 +522,8 @@ int main(int argc, char ** argv) {
         }
         auto * mem = llama_get_memory(coupled.get());
 
-        // Verify recurrent seq_pos_min tracks only tail.pos (> 0 after multi-token prompt),
-        // explaining why server_lookahead_sequences's pure-attention owner_min_ check rejects it.
+        // Recurrent seq_pos_min tracks tail.pos (> 0 after a multi-token prompt),
+        // unlike pure attention KV caches where seq_pos_min remains 0.
         const llama_pos pre_min = llama_memory_seq_pos_min(mem, 0);
         const llama_pos pre_max = llama_memory_seq_pos_max(mem, 0);
         if (pre_max != round_start - 1 || pre_min != round_start - 1) {
@@ -497,21 +546,14 @@ int main(int argc, char ** argv) {
             }
         }
 
-        const llama_token root = pick_non_eog(vocab, n_vocab, 100);
+        llama_token root = 0;
         server_lookahead_reference state(n_vocab, W, J, G);
-        // Seed two distinct n-gram candidates rooted at `root` (100, 101, 102 exist at init;
-        // advancing twice populates two distinct 3-token continuations under key `root` = 100).
-        state.advance({pick_non_eog(vocab, n_vocab, 17),
-                       pick_non_eog(vocab, n_vocab, 29),
-                       pick_non_eog(vocab, n_vocab, 41)}, true);
-        state.advance({pick_non_eog(vocab, n_vocab, 59),
-                       pick_non_eog(vocab, n_vocab, 73),
-                       pick_non_eog(vocab, n_vocab, 89)}, true);
-        state.advance({pick_non_eog(vocab, n_vocab, 97),
-                       pick_non_eog(vocab, n_vocab, 13),
-                       pick_non_eog(vocab, n_vocab, 31)}, true);
+        if (!seed_reference_candidates(state, vocab, n_vocab, G, root)) {
+            fprintf(stderr, "failed to seed %d non-EOG lookahead candidates\n", G);
+            return 1;
+        }
         const auto plan = state.plan(root, round_start, seq_ids);
-        if ((int) plan.candidates.size() != 2 || (int) plan.window_rows.size() != W) {
+        if ((int) plan.candidates.size() != G || (int) plan.window_rows.size() != W) {
             fprintf(stderr, "unexpected plan candidates (%zu) or window_rows (%zu)\n",
                     plan.candidates.size(), plan.window_rows.size());
             return 1;
@@ -525,8 +567,8 @@ int main(int argc, char ** argv) {
         ucnt.ubatches = 0;
         const int rc = llama_process(coupled.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (is_recurrent) {
-            // Pure llama_memory_recurrent passes sequential=true to split_equal, which MUST
-            // reject coupled multi-sequence rows (has_cpl == true).
+            // Pure llama_memory_recurrent passes sequential=true to split_equal, which
+            // rejects coupled multi-sequence rows (has_cpl == true).
             if (rc == 0) {
                 fprintf(stderr, "pure recurrent '%s' unexpectedly accepted coupled Jacobi batch\n", arch_name.c_str());
                 return 1;
@@ -537,15 +579,15 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             coupled_ubatches_342 = ucnt.ubatches;
-            // W=3, J=4 coupled staircase MUST split into multiple sequential ubatches (W + J - 2 = 5).
+            // W=3, J=4 coupled staircase splits into multiple sequential ubatches.
             if (coupled_ubatches_342 < W + 1) {
                 fprintf(stderr, "expected coupled batch to split into >= %d ubatches on '%s', got %d\n",
                         W + 1, arch_name.c_str(), coupled_ubatches_342);
                 return 1;
             }
 
-            // Compare EVERY output row (root + 6 candidate rows + 3 Jacobi window_rows = 10 rows)
-            // against an independently reconstructed serial per-history oracle!
+            // Compare every output row (root + candidate rows + Jacobi window_rows)
+            // against an independently reconstructed serial per-history oracle.
             for (size_t row = 0; row < plan.rows.size(); ++row) {
                 if (!plan.rows[row].output) {
                     continue;
@@ -586,21 +628,21 @@ int main(int argc, char ** argv) {
                     return 1;
                 }
                 const auto cmp = compare_logits(llama_get_logits_ith(coupled.get(), (int32_t) row),
-                                                llama_get_logits_ith(serial.get(), -1), n_vocab);
+                                                llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
                 worst_coupled_diff = std::max(worst_coupled_diff, cmp.max_abs_diff);
                 if (!cmp.ok) {
-                    fprintf(stderr, "Suite 3 coupled row %zu mismatch on '%s': max_diff=%.8g got=%d exp=%d\n",
-                            row, arch_name.c_str(), cmp.max_abs_diff, cmp.actual_best, cmp.expected_best);
+                    fprintf(stderr, "Suite 3 coupled row %zu mismatch on '%s': max_diff=%.8g cos=%.8f got=%d exp=%d\n",
+                            row, arch_name.c_str(), cmp.max_abs_diff, cmp.cos_sim, cmp.actual_best, cmp.expected_best);
                     return 1;
                 }
                 ++coupled_checked_rows;
             }
 
-            // Check partial seq_rm on cand0_seq (rolling back 2 of its J-1 = 3 post-root tokens):
+            // Check partial seq_rm on cand0_seq (rolling back 2 of its J - 1 = 3 post-root tokens):
             // - Because plan_round places all candidate tokens before the Jacobi staircase, split_equal
             //   packs the G candidates' (J - 1) post-root tokens into one (J - 1)-token ubatch, leaving
-            //   cell.rs_max = J - 2 when n_rs_seq >= J - 2, and 0 when n_rs_seq == 0!
-            // - Conversely, rolling back ALL J - 1 post-root tokens (p0 = round_start + 1, rollback = J - 1 > rs_max)
+            //   cell.rs_max = J - 2 when n_rs_seq >= J - 2, and 0 when n_rs_seq == 0.
+            // - Conversely, rolling back all J - 1 post-root tokens (p0 = round_start + 1, rollback = J - 1 > rs_max)
             //   always returns false on cand0_seq because root ran in separate ubatch 0.
             const llama_seq_id cand0_seq = plan.candidates[0].seq_id;
             if (llama_memory_seq_rm(mem, cand0_seq, round_start + 1, -1)) {
@@ -620,7 +662,7 @@ int main(int argc, char ** argv) {
                             arch_name.c_str());
                     return 1;
                 }
-                // Verify cand0_seq's rolled-back recurrent state survived the subsequent Jacobi ubatches intact!
+                // Verify cand0_seq's rolled-back recurrent state survived the subsequent Jacobi ubatches.
                 if (n_swa == 0 || params.swa_full) {
                     const llama_token probe_tok = pick_non_eog(vocab, n_vocab, 77);
                     common_batch probe_b(coupled.get());
@@ -633,7 +675,7 @@ int main(int argc, char ** argv) {
                         return 1;
                     }
                     const auto cmp_rs = compare_logits(llama_get_logits_ith(coupled.get(), -1),
-                                                       llama_get_logits_ith(serial.get(), -1), n_vocab);
+                                                       llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
                     worst_coupled_diff = std::max(worst_coupled_diff, cmp_rs.max_abs_diff);
                     if (!cmp_rs.ok) {
                         fprintf(stderr, "coupled candidate rs_rollback corrupted across Jacobi ubatches on '%s' (diff=%.8g)\n",
@@ -652,8 +694,8 @@ int main(int argc, char ** argv) {
                 return true;
             };
 
-            // Outcome (a) Full match (accepted = J - 1 = 3) via seq_cp(cand1_seq -> 0) with ZERO replay
-            // (valid when non-SWA or --swa-full; on compact SWA past n_swa, test PARTIAL_ONLY + replay too).
+            // Outcome (a): full match (accepted = J - 1 = 3) via seq_cp(cand1_seq -> 0) without replay
+            // (valid when non-SWA or --swa-full; on compact SWA past n_swa, test PARTIAL_ONLY + replay below).
             const auto & cand1 = plan.candidates[1];
             if (n_swa == 0 || params.swa_full) {
                 if (!llama_memory_seq_rm(mem, 0, -1, -1)) {
@@ -673,7 +715,7 @@ int main(int argc, char ** argv) {
                     return 1;
                 }
                 const auto cmp = compare_logits(llama_get_logits_ith(coupled.get(), -1),
-                                                llama_get_logits_ith(serial.get(), -1), n_vocab);
+                                                llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
                 worst_coupled_diff = std::max(worst_coupled_diff, cmp.max_abs_diff);
                 if (!cmp.ok) {
                     fprintf(stderr, "Suite 3 full-match continuation mismatch on '%s' (diff=%.8g)\n",
@@ -686,8 +728,8 @@ int main(int argc, char ** argv) {
                 }
             }
 
-            // Outcome (b) Abort back to pre-round state via PARTIAL_ONLY checkpoint restore,
-            // then Outcome (c) Partial match (accepted = 2 < J - 1) via replay [root, c1, c2, follow].
+            // Outcome (b): abort back to pre-round state via PARTIAL_ONLY checkpoint restore,
+            // then Outcome (c): partial match (accepted = 2 < J - 1) via replay [root, c1, c2, follow].
             if (!load_seq_ckpt(coupled.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, pre_round_ckpt, round_start - 1)) {
                 fprintf(stderr, "Suite 3 pre-round restore failed\n");
                 return 1;
@@ -705,7 +747,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             const auto cmp_part = compare_logits(llama_get_logits_ith(coupled.get(), -1),
-                                                 llama_get_logits_ith(serial.get(), -1), n_vocab);
+                                                 llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
             worst_coupled_diff = std::max(worst_coupled_diff, cmp_part.max_abs_diff);
             if (!cmp_part.ok) {
                 fprintf(stderr, "Suite 3 partial-match continuation mismatch on '%s' (diff=%.8g)\n",
@@ -715,7 +757,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // Measure default Mode 1 (W=15, J=5, G=15 -> 120 rows) split_equal ubatch count & decode latency on hybrids.
+    // Measure default Mode 1 (W=15, J=5, G=15 -> 120 rows) split_equal ubatch count and decode latency on hybrids.
     double coupled_15515_ms = 0.0;
     double serial_1tok_ms   = 0.0;
     if (is_hybrid && measure_mode) {
@@ -735,14 +777,14 @@ int main(int argc, char ** argv) {
         if (!ctx15 || !lookahead_test_eval_prompt(ctx15.get(), prompt)) {
             return 1;
         }
-        // Time 1-token baseline step first
+        // Time 1-token baseline step first.
         {
             std::vector<uint8_t> ck;
             if (!save_seq_ckpt(ctx15.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, ck)) {
                 return 1;
             }
             common_batch b1(ctx15.get());
-            b1.add(pick_non_eog(vocab, n_vocab, 100), round_start, 0, true);
+            b1.add(pick_non_eog(vocab, n_vocab, 10), round_start, 0, true);
             const auto s0 = std::chrono::steady_clock::now();
             if (llama_process(ctx15.get(), LLAMA_PROCESS_TYPE_DECODE, b1.get()) != 0) {
                 return 1;
@@ -761,10 +803,18 @@ int main(int argc, char ** argv) {
                 llama_memory_seq_cp(m15, 0, i, -1, -1);
             }
         }
+        llama_token root15 = 0;
         server_lookahead_reference st15(n_vocab, W, J, G);
-        std::vector<llama_token> seed15(W, pick_non_eog(vocab, n_vocab, 19));
-        st15.advance(seed15, true);
-        const auto pl15 = st15.plan(pick_non_eog(vocab, n_vocab, 100), round_start, ids);
+        if (!seed_reference_candidates(st15, vocab, n_vocab, G, root15)) {
+            fprintf(stderr, "failed to seed %d candidates for 15/5/15 measurement\n", G);
+            return 1;
+        }
+        const auto pl15 = st15.plan(root15, round_start, ids);
+        if ((int) pl15.candidates.size() != G || (int) pl15.rows.size() != (W + G) * (J - 1)) {
+            fprintf(stderr, "expected %d candidates / %d rows for 15/5/15 plan, got %zu / %zu\n",
+                    G, (W + G) * (J - 1), pl15.candidates.size(), pl15.rows.size());
+            return 1;
+        }
         common_batch b15(ctx15.get());
         for (const auto & row : pl15.rows) {
             b15.add(row.token, row.pos, row.seq_ids, row.output);
@@ -780,9 +830,9 @@ int main(int argc, char ** argv) {
     }
 
     // -------------------------------------------------------------------------
-    // Suite 4: Uncoupled equal-length independent chains in ONE single ubatch,
+    // Suite 4: Uncoupled equal-length independent chains in one ubatch,
     //          sibling-sequence perturbation invariance, and rs_rollback vs
-    //          hybrid_iswa compact-SWA interaction (WP5.B Item 3)
+    //          hybrid_iswa compact-SWA interaction
     // -------------------------------------------------------------------------
     int indep_ubatches = 0;
     double indep_decode_ms = 0.0;
@@ -795,7 +845,7 @@ int main(int argc, char ** argv) {
         ubatch_counter ucnt;
         auto cp = base_cp;
         cp.n_seq_max = 1 + K;
-        cp.n_rs_seq = J; // enables direct partial rollback on rs_rollback-capable archs!
+        cp.n_rs_seq = J; // enables direct partial rollback on rs_rollback-capable architectures
         cp.swa_full = params.swa_full;
         cp.cb_eval = count_ubatch_cb;
         cp.cb_eval_user_data = &ucnt;
@@ -808,14 +858,14 @@ int main(int argc, char ** argv) {
         auto * mem = llama_get_memory(indep.get());
         const uint32_t effective_rs = llama_n_rs_seq(indep.get());
 
-        const llama_token root = pick_non_eog(vocab, n_vocab, 100);
+        const llama_token root = pick_non_eog(vocab, n_vocab, 10);
         const llama_tokens chains_a[K] = {
             {root, pick_non_eog(vocab, n_vocab, 11), pick_non_eog(vocab, n_vocab, 12), pick_non_eog(vocab, n_vocab, 13)},
             {root, pick_non_eog(vocab, n_vocab, 21), pick_non_eog(vocab, n_vocab, 22), pick_non_eog(vocab, n_vocab, 23)},
             {root, pick_non_eog(vocab, n_vocab, 31), pick_non_eog(vocab, n_vocab, 32), pick_non_eog(vocab, n_vocab, 33)},
             {root, pick_non_eog(vocab, n_vocab, 41), pick_non_eog(vocab, n_vocab, 42), pick_non_eog(vocab, n_vocab, 43)},
         };
-        // Perturbed chains: chain index 1 (seq_id = 2) is IDENTICAL; sibling chains 0, 2, 3 are radically mutated!
+        // Perturbed chains: chain index 1 (seq_id = 2) is unchanged while sibling chains 0, 2, 3 are modified.
         const llama_tokens chains_b[K] = {
             {pick_non_eog(vocab, n_vocab, 91), pick_non_eog(vocab, n_vocab, 92), pick_non_eog(vocab, n_vocab, 93), pick_non_eog(vocab, n_vocab, 94)},
             chains_a[1],
@@ -823,7 +873,7 @@ int main(int argc, char ** argv) {
             {pick_non_eog(vocab, n_vocab, 61), pick_non_eog(vocab, n_vocab, 62), pick_non_eog(vocab, n_vocab, 63), pick_non_eog(vocab, n_vocab, 64)},
         };
 
-        // Fork seq 0 -> 1..K WITHOUT mutating seq 0!
+        // Fork seq 0 -> 1..K without mutating seq 0.
         for (int s = 1; s <= K; ++s) {
             llama_memory_seq_cp(mem, 0, s, -1, -1);
         }
@@ -843,20 +893,20 @@ int main(int argc, char ** argv) {
         indep_ubatches = ucnt.ubatches;
         indep_decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        // CRITICAL INVARIANT: All K equal-length disjoint chains MUST execute in ONE single ubatch
-        // across llama_memory_hybrid, llama_memory_hybrid_iswa, AND pure llama_memory_recurrent!
+        // All K equal-length disjoint chains must execute in a single ubatch across
+        // llama_memory_hybrid, llama_memory_hybrid_iswa, and llama_memory_recurrent.
         if (indep_ubatches != 1) {
             fprintf(stderr, "expected independent equal-length chains to run in 1 ubatch on '%s', got %d\n",
                     arch_name.c_str(), indep_ubatches);
             return 1;
         }
-        // Owner seq 0 must still sit untouched at round_start - 1 (zero-checkpoint abort capability!).
+        // Owner seq 0 remains untouched at round_start - 1 so aborts require no checkpoint restore.
         if (llama_memory_seq_pos_max(mem, 0) != round_start - 1) {
             fprintf(stderr, "owner seq 0 was unexpectedly mutated during independent-chain round\n");
             return 1;
         }
 
-        // Save chain 1 (seq_id = 2) logits from run A and compare ALL K * J = 16 rows against serial oracle.
+        // Save chain 1 (seq_id = 2) logits from run A and compare all K * J = 16 rows against serial oracle.
         std::vector<std::vector<float>> chain1_logits_a(J, std::vector<float>(n_vocab));
         for (int s = 0; s < K; ++s) {
             for (int d = 0; d < J; ++d) {
@@ -881,7 +931,7 @@ int main(int argc, char ** argv) {
             }
         }
 
-        // Zero-checkpoint abort: simply drop temporary sequences 1..K because seq 0 was never mutated!
+        // Zero-checkpoint abort: drop temporary sequences 1..K because seq 0 was not mutated.
         for (int s = 1; s <= K; ++s) {
             if (!llama_memory_seq_rm(mem, s, -1, -1)) {
                 fprintf(stderr, "failed to drop temporary sequence %d on abort\n", s);
@@ -915,11 +965,11 @@ int main(int argc, char ** argv) {
             }
         }
 
-        // Test partial commit of chain 1 (seq_id = 2, accepting [root, c1], rolling back 2 tokens c2, c3 at round_start + 2):
-        // - When effective_rs >= J - 1 AND (n_swa == 0 || params.swa_full): direct in-place seq_rm MUST succeed
-        //   with ZERO checkpoint restore and ZERO replay, matching the serial oracle!
-        // - When effective_rs >= J - 1 AND (n_swa > 0 && !params.swa_full) past n_swa: mem_recr rolls back,
-        //   yet kv_swa already purged masked cell (round_start + 3 - n_swa) needed at pos = round_start + 2!
+        // Test partial commit of chain 1 (seq_id = 2, accepting [root, c1], rolling back c2, c3 at round_start + 2):
+        // - When effective_rs >= J - 1 and (n_swa == 0 || params.swa_full), direct in-place seq_rm succeeds
+        //   without checkpoint restore or replay, matching the serial oracle.
+        // - When effective_rs >= J - 1 and (n_swa > 0 && !params.swa_full) past n_swa, mem_recr rolls back,
+        //   while compact kv_swa requires --swa-full or replay once the SWA ring wraps.
         const llama_seq_id target_seq = 2;
         if (effective_rs >= (uint32_t) (J - 1)) {
             const bool rm_ok = llama_memory_seq_rm(mem, target_seq, round_start + 2, -1);
@@ -930,8 +980,8 @@ int main(int argc, char ** argv) {
                     return 1;
                 }
                 // Materialize any lazy sequence-keyed rs_idx[target_seq] rollback by decoding
-                // the continuation token on target_seq BEFORE promoting target_seq -> 0 via seq_cp
-                // (llama_memory_recurrent::seq_cp copies cell.tail/rs_pend, not rs_idx[seq_id]!).
+                // the continuation token on target_seq before promoting target_seq -> 0 via seq_cp
+                // (llama_memory_recurrent::seq_cp copies cell.tail/rs_pend, not rs_idx[seq_id]).
                 const llama_token next_tok = pick_non_eog(vocab, n_vocab, 55);
                 common_batch cont_b(indep.get());
                 cont_b.add(next_tok, round_start + 2, target_seq, true);
@@ -944,13 +994,13 @@ int main(int argc, char ** argv) {
                 }
                 const auto cmp = compare_logits(llama_get_logits_ith(indep.get(), -1),
                                                 llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
-                worst_perturb_diff = std::max(worst_perturb_diff, cmp.max_abs_diff);
+                worst_indep_diff = std::max(worst_indep_diff, cmp.max_abs_diff);
                 if (!cmp.ok) {
                     fprintf(stderr, "Suite 4 post-rs_rollback continuation mismatch on '%s' (diff=%.8g cos=%.8f)\n",
                             arch_name.c_str(), cmp.max_abs_diff, cmp.cos_sim);
                     return 1;
                 }
-                // Now that rs_idx[target_seq] has materialized into target_seq's cell, promote to seq 0!
+                // Promote target_seq -> seq 0 after rs_idx[target_seq] has materialized into its cell.
                 if (!llama_memory_seq_rm(mem, 0, -1, -1)) {
                     return 1;
                 }
@@ -962,9 +1012,7 @@ int main(int argc, char ** argv) {
                 }
                 rs_rollback_tested = true;
             } else {
-                // Compact hybrid_iswa without --swa-full past n_swa: even when rs_idx[target_seq]
-                // rolls back mem_recr cleanly, kv_swa already purged masked cells for the rejected tail,
-                // drifting from the full-window oracle!
+                // Pre-wrap check on compact hybrid_iswa when size_swa still retains pre-round cells.
                 if (rm_ok) {
                     const llama_token next_tok = pick_non_eog(vocab, n_vocab, 55);
                     common_batch cont_b(indep.get());
@@ -977,8 +1025,8 @@ int main(int argc, char ** argv) {
                         return 1;
                     }
                     const auto cmp = compare_logits(llama_get_logits_ith(indep.get(), -1),
-                                                    llama_get_logits_ith(serial.get(), -1), n_vocab);
-                    worst_perturb_diff = std::max(worst_perturb_diff, cmp.max_abs_diff);
+                                                    llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
+                    worst_indep_diff = std::max(worst_indep_diff, cmp.max_abs_diff);
                     if (!cmp.ok) {
                         fprintf(stderr, "Suite 4 compact pre-wrap continuation mismatch on '%s' (diff=%.8g)\n",
                                 arch_name.c_str(), cmp.max_abs_diff);
@@ -990,7 +1038,7 @@ int main(int argc, char ** argv) {
                 }
             }
         } else {
-            // Non-rs_rollback arch (e.g. granitehybrid / mamba2): replay accepted [root, c1, c2] onto clean seq 0!
+            // Non-rs_rollback architectures (e.g. granitehybrid / mamba2): replay accepted tokens onto clean seq 0.
             for (int s = 1; s <= K; ++s) {
                 if (!llama_memory_seq_rm(mem, s, -1, -1)) {
                     return 1;
@@ -1009,8 +1057,8 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             const auto cmp = compare_logits(llama_get_logits_ith(indep.get(), -1),
-                                            llama_get_logits_ith(serial.get(), -1), n_vocab);
-            worst_perturb_diff = std::max(worst_perturb_diff, cmp.max_abs_diff);
+                                            llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
+            worst_indep_diff = std::max(worst_indep_diff, cmp.max_abs_diff);
             if (!cmp.ok) {
                 fprintf(stderr, "Suite 4 post-replay continuation mismatch on '%s' (diff=%.8g)\n",
                         arch_name.c_str(), cmp.max_abs_diff);
@@ -1020,17 +1068,17 @@ int main(int argc, char ** argv) {
 
         // Post-ring-wrap check on compact llama_memory_hybrid_iswa (n_swa == 32, size_swa == 256 < size_base == 512):
         // once pos = 260 > size_swa = 256 wraps the SWA ring:
-        //   (a) advancing seq 0 by 4 speculative tokens without a checkpoint overwrites masked SWA cells,
-        //       causing either seq_rm rejection or logit drift if rolled back in-place;
-        //   (b) saving a pre-round PARTIAL_ONLY checkpoint (smaller than full state!) and replaying accepted
-        //       tokens restores exact serial-oracle parity across the wrapped SWA ring!
+        //   (a) speculative writes exceeding ring slack overwrite masked SWA cells, causing either
+        //       seq_rm rejection or logit drift if rolled back in place;
+        //   (b) restoring a pre-round PARTIAL_ONLY checkpoint and replaying accepted tokens
+        //       preserves serial-oracle parity across the wrapped SWA ring.
         if (is_hybrid && n_swa > 0 && n_swa <= 64 && !params.swa_full) {
             const llama_tokens wrap_prompt = build_deterministic_prompt(vocab, n_vocab, 260);
             auto wrap_cp = base_cp;
             wrap_cp.n_ctx = 512;
             wrap_cp.n_batch = 64;
             wrap_cp.n_ubatch = 64;
-            wrap_cp.n_seq_max = 4; // 512 % 4 == 0 and GGML_PAD(32*4 + 64, 256) == 256 < 512!
+            wrap_cp.n_seq_max = 4; // 512 % 4 == 0 and GGML_PAD(32*4 + 64, 256) == 256 < 512
             wrap_cp.n_rs_seq = J;
             wrap_cp.swa_full = false;
             llama_ctx_ptr wrap_ctx(llama_init_from_model(model.get(), wrap_cp), llama_free);
@@ -1048,9 +1096,9 @@ int main(int argc, char ** argv) {
                         wrap_ckpt.size(), wrap_full_sz, arch_name.c_str());
                 return 1;
             }
-            // (a) Multi-ubatch speculative advance exceeding compact SWA ring slack (size_swa - n_swa = 256 - 32 = 224):
+            // (a) Multi-ubatch speculative advance exceeding compact SWA ring slack (size_swa - n_swa = 224):
             //     advancing seq 0 across 58 x 4-token ubatches (232 > 224 tokens) overwrites [230..255] in kv_swa,
-            //     so in-place seq_rm(0, 261, -1) either fails or produces severe SWA window drift!
+            //     so in-place seq_rm(0, 261, -1) either fails or produces SWA window drift.
             for (int step = 0; step < 58; ++step) {
                 common_batch spec4(wrap_ctx.get());
                 for (int d = 0; d < J; ++d) {
@@ -1083,7 +1131,7 @@ int main(int argc, char ** argv) {
                         arch_name.c_str());
                 return 1;
             }
-            // (b) Restore PARTIAL_ONLY checkpoint and verify 3 independent chains + replay match serial oracle!
+            // (b) Restore PARTIAL_ONLY checkpoint and verify 3 independent chains + replay match serial oracle.
             if (!load_seq_ckpt(wrap_ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, wrap_ckpt, 259)) {
                 return 1;
             }
@@ -1113,8 +1161,8 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             const auto wcmp = compare_logits(llama_get_logits_ith(wrap_ctx.get(), -1),
-                                             llama_get_logits_ith(serial.get(), -1), n_vocab);
-            worst_perturb_diff = std::max(worst_perturb_diff, wcmp.max_abs_diff);
+                                             llama_get_logits_ith(serial.get(), -1), n_vocab, true, is_quant);
+            worst_indep_diff = std::max(worst_indep_diff, wcmp.max_abs_diff);
             if (!wcmp.ok) {
                 fprintf(stderr, "post-wrap hybrid_iswa PARTIAL_ONLY replay mismatch on '%s' (diff=%.8g)\n",
                         arch_name.c_str(), wcmp.max_abs_diff);
@@ -1148,7 +1196,7 @@ int main(int argc, char ** argv) {
         mem_seq31 = measure_ctx_mem(31);
     }
 
-    printf("WP5B_SUMMARY arch=%s mem=%s swa_full=%d prompt=%zu "
+    printf("LOOKAHEAD_HYBRID_SUMMARY arch=%s mem=%s swa_full=%d prompt=%zu "
            "ckpt_partial_short=%zu ckpt_partial_long=%zu ckpt_full_long=%zu "
            "save_us=%.1f load_us=%.1f "
            "coupled_ubatches_342=%d coupled_ubatches_15515=%d coupled_rows=%d "
