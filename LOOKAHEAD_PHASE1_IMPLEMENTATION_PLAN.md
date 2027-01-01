@@ -203,7 +203,12 @@ Treat sliding-window attention (`llama_kv_cache_iswa`) and hybrid/recurrent stat
 1. Run the benchmark matrix in section 8 using the same build/settings and report both gains and losses.
 2. Document CLI and server response behavior, settings, model/backend scope, capacity requirements, fallback reasons, known differences from the standalone example and reproduction steps. Do not expose metrics by default if they risk logging prompt content.
 3. Review the complete diff against the applicable security, design, server, tests and general checklists in the code-review skill; record actually-run and skipped style, test and CI checks. If later preparing an upstream contribution, separately check current upstream scope, issue/PR and AI-disclosure guidance.
-4. Review readiness for posterior phases: Phase 1 remains reference lookahead on pure-attention (`llama_kv_cache` and Tier 1 `--swa-full` `llama_kv_cache_iswa`); compact-ring SWA (`WP-SWA-Tier2` below), uncoupled hybrid/recurrent chain verification (`WP-Hybrid-Chains` below), and tree/top-N modes each proceed as explicit posterior work packages with their own acceptance gates.
+4. Review readiness for posterior phases: Phase 1 remains greedy reference lookahead on pure-attention (`llama_kv_cache` and Tier 1 `--swa-full` `llama_kv_cache_iswa`). Once `WP6` closes Phase 1, posterior work proceeds in dependency order:
+   - **`Stage 2A` - Bounded shared-prefix tree verifier** (greedy parity first on append-only pure attention + Tier 1 `--swa-full`);
+   - **`Stage 2B` - Stochastic sampling (`temperature > 0`) + zero-clone raw-logit proposal fast path** (pulled ahead of the top-N generators so both Mode 1 and Stage 2A trees inherit lossless multi-seed stochastic target sampling and zero-RNG raw-logit proposals before tuning top-N trees);
+   - **`Stage 3` (reordered) - `Mode 3: window-topn`** (simpler position-window top-N generator first, validating the full tree + stochastic pipeline end-to-end without 2D trajectory alignment state);
+   - **`Stage 4` (reordered) - `Mode 2: trajectory-topn`** (Jacobi trajectory candidate harvesting/alignment layered onto the proven tree + stochastic stack);
+   - **Memory-class & concurrency expansions:** compact-ring SWA (`Stage 5C` / `WP-SWA-Tier2` below), uncoupled `1 + K` hybrid/recurrent chain verification (`WP-Hybrid-Chains` below, reusing top-K candidate paths and `Stage 2B` stochastic sampling), and `--parallel > 1` concurrency (`Stage 6`).
 
 **Gate:** correctness first, bounded resource use, transparent limitations, reproducible real-server results, feature off by default.
 
