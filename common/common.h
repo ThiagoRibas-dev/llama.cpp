@@ -440,6 +440,22 @@ struct common_params_speculative {
     }
 };
 
+enum common_lookahead_mode {
+    COMMON_LOOKAHEAD_MODE_OFF = 0,
+    COMMON_LOOKAHEAD_MODE_REFERENCE,
+};
+
+struct common_params_lookahead {
+    common_lookahead_mode mode       = COMMON_LOOKAHEAD_MODE_OFF;
+    int32_t               window     = 15; // Jacobi window width W [1..128]
+    int32_t               ngram_size = 5;  // n-gram size J [3..32]
+    int32_t               ngram_pool = 15; // max verification n-grams per key G [1..128]
+
+    bool is_enabled() const {
+        return mode != COMMON_LOOKAHEAD_MODE_OFF;
+    }
+};
+
 struct common_params_diffusion {
     int32_t steps         = 128;
     bool    visual_mode   = false;
@@ -541,6 +557,7 @@ struct common_params {
 
     struct common_params_sampling    sampling;
     struct common_params_speculative speculative;
+    struct common_params_lookahead   lookahead;
     struct common_params_diffusion   diffusion;
 
     struct common_params_model model;
@@ -609,9 +626,10 @@ struct common_params {
     bool cont_batching     = true;  // insert new sequences for decoding on-the-fly
     bool no_perf           = false; // disable performance metrics
     bool show_timings      = true;  // show timing information on CLI
-    bool ctx_shift         = false; // context shift on infinite text generation
-    bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
-    bool kv_unified        = false; // enable unified KV cache
+    bool ctx_shift           = false; // context shift on infinite text generation
+    bool swa_full            = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
+    bool kv_unified          = false; // enable unified KV cache
+    bool kv_unified_explicit = false; // set by --kv-unified / --no-kv-unified
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation

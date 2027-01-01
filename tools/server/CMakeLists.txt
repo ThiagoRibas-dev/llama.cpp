@@ -10,6 +10,8 @@ add_library(${TARGET} STATIC
     server-lookahead-budget.h
     server-lookahead-round-batch.h
     server-lookahead-round-commit.h
+    server-lookahead-sampling.h
+    server-lookahead-stop.h
     server-lookahead-window-stage.h
     server-chat.cpp
     server-chat.h

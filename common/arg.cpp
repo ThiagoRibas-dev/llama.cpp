@@ -1822,6 +1822,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
         [](common_params & params, bool value) {
             params.kv_unified = value;
+            params.kv_unified_explicit = true;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
@@ -4690,6 +4691,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.ngram_map_k4v.min_hits = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+
+    add_opt(common_arg(
+        {"--lookahead-mode"}, "<off|reference>",
+        "experimental self-speculative lookahead decoding mode for llama-server (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") {
+                params.lookahead.mode = COMMON_LOOKAHEAD_MODE_OFF;
+            } else if (value == "reference") {
+                params.lookahead.mode = COMMON_LOOKAHEAD_MODE_REFERENCE;
+            } else {
+                throw std::invalid_argument("lookahead-mode must be 'off' or 'reference'");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOKAHEAD_MODE"));
+    add_opt(common_arg(
+        {"--lookahead-window"}, "N",
+        string_format("Jacobi window width W for lookahead decoding (default: %d)", params.lookahead.window),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 128) {
+                throw std::invalid_argument("lookahead-window must be between 1 and 128 inclusive");
+            }
+            params.lookahead.window = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOKAHEAD_WINDOW"));
+    add_opt(common_arg(
+        {"--lookahead-ngram-size"}, "N",
+        string_format("n-gram size J for lookahead decoding (default: %d)", params.lookahead.ngram_size),
+        [](common_params & params, int value) {
+            if (value < 3 || value > 32) {
+                throw std::invalid_argument("lookahead-ngram-size must be between 3 and 32 inclusive");
+            }
+            params.lookahead.ngram_size = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOKAHEAD_NGRAM_SIZE"));
+    add_opt(common_arg(
+        {"--lookahead-ngram-pool"}, "N",
+        string_format("maximum pooled verification n-grams per token G for lookahead decoding (default: %d)", params.lookahead.ngram_pool),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 128) {
+                throw std::invalid_argument("lookahead-ngram-pool must be between 1 and 128 inclusive");
+            }
+            params.lookahead.ngram_pool = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOKAHEAD_NGRAM_POOL"));
 
     //
     // removed params

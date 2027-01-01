@@ -83,6 +83,9 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
 
+    // thread-safe: true when an unrecoverable lookahead round error quarantined the context
+    bool is_quarantined() const;
+
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
 

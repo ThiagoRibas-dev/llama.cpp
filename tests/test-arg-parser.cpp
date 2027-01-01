@@ -551,6 +551,50 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
     }
 
+    {
+        printf("test-arg-parser: test server lookahead CLI arguments\n\n");
+        common_params p_la;
+        argv = {"binary_name", "-m", "model.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_la, LLAMA_EXAMPLE_SERVER));
+        assert(p_la.lookahead.mode == COMMON_LOOKAHEAD_MODE_OFF);
+        assert(!p_la.lookahead.is_enabled());
+        assert(p_la.lookahead.window == 15);
+        assert(p_la.lookahead.ngram_size == 5);
+        assert(p_la.lookahead.ngram_pool == 15);
+        assert(!p_la.kv_unified_explicit);
+
+        p_la = common_params();
+        argv = {"binary_name", "-m", "model.gguf", "--lookahead-mode", "reference",
+                "--lookahead-window", "8", "--lookahead-ngram-size", "4", "--lookahead-ngram-pool", "10", "--no-kv-unified"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_la, LLAMA_EXAMPLE_SERVER));
+        assert(p_la.lookahead.mode == COMMON_LOOKAHEAD_MODE_REFERENCE);
+        assert(p_la.lookahead.is_enabled());
+        assert(p_la.lookahead.window == 8);
+        assert(p_la.lookahead.ngram_size == 4);
+        assert(p_la.lookahead.ngram_pool == 10);
+        assert(p_la.kv_unified_explicit && !p_la.kv_unified);
+
+        // server-only: rejected in non-server examples
+        p_la = common_params();
+        argv = {"binary_name", "-m", "model.gguf", "--lookahead-mode", "reference"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_la, LLAMA_EXAMPLE_COMMON));
+
+        // invalid mode and out-of-range dimensions
+        for (const auto & bad_argv : std::vector<std::vector<std::string>>{
+                {"binary_name", "-m", "model.gguf", "--lookahead-mode", "bogus"},
+                {"binary_name", "-m", "model.gguf", "--lookahead-window", "0"},
+                {"binary_name", "-m", "model.gguf", "--lookahead-window", "129"},
+                {"binary_name", "-m", "model.gguf", "--lookahead-ngram-size", "2"},
+                {"binary_name", "-m", "model.gguf", "--lookahead-ngram-size", "33"},
+                {"binary_name", "-m", "model.gguf", "--lookahead-ngram-pool", "0"},
+                {"binary_name", "-m", "model.gguf", "--lookahead-ngram-pool", "129"},
+        }) {
+            common_params p_bad;
+            auto copy = bad_argv;
+            assert(false == common_params_parse(copy.size(), list_str_to_char(copy).data(), p_bad, LLAMA_EXAMPLE_SERVER));
+        }
+    }
+
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");

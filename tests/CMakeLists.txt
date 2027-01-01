@@ -536,6 +536,13 @@ if (LLAMA_TESTS_HAVE_MTMD)
                 --rounds $<TARGET_FILE:test-lookahead-rounds> --serial $<TARGET_FILE:test-lookahead-serial>
                 --model "${LLAMA_LOOKAHEAD_TEST_MODEL}")
         set_property(TEST lookahead-model-long-prompt PROPERTY LABELS behavior)
+        if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
+            add_test(NAME lookahead-model-server-http
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-lookahead-server-http.py
+                    --server $<TARGET_FILE:llama-server>
+                    --model "${LLAMA_LOOKAHEAD_TEST_MODEL}")
+            set_property(TEST lookahead-model-server-http PROPERTY LABELS behavior)
+        endif()
     endif()
 elseif (LLAMA_LOOKAHEAD_TEST_MODEL)
     message(FATAL_ERROR "LLAMA_LOOKAHEAD_TEST_MODEL requires a tools or standalone mtmd build")

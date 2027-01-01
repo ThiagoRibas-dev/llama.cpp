@@ -153,6 +153,21 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_parallel = 1;
         }
 
+        if (params.lookahead.is_enabled()) {
+            if (params.n_parallel < 0) {
+                params.n_parallel = 1;
+            }
+            if (params.n_parallel != 1) {
+                SRV_ERR("--lookahead-mode reference requires --parallel 1 (got %d)\n", params.n_parallel);
+                return false;
+            }
+            if (params.kv_unified_explicit && !params.kv_unified) {
+                SRV_ERR("%s", "--lookahead-mode reference requires --kv-unified (--no-kv-unified is unsupported)\n");
+                return false;
+            }
+            params.kv_unified = true;
+        }
+
         if (params.n_parallel < 0) {
             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
 

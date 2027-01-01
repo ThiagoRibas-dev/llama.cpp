@@ -13,6 +13,7 @@
 #include "../tools/server/server-lookahead-window-stage.h"
 #include "../tools/server/server-lookahead-sequences.h"
 #include "../tools/server/server-lookahead-sampling.h"
+#include "../tools/server/server-lookahead-stop.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
 #include "../tools/server/server-schema.h"
@@ -2754,6 +2755,65 @@ static void test_lookahead_window_stage(testing & t) {
     }
 }
 
+static void test_lookahead_stop_probe(testing & t) {
+    // 1. Multi-token partial + full antiprompt stop without mutating caller strings
+    {
+        const std::string live_text = "prefix ";
+        const std::vector<std::string> stops = {"", "alpha beta"};
+        server_lookahead_stop_probe probe(
+                nullptr, live_text, live_text.size(), false, 0,
+                /* prompt_tokens = */ 4, /* n_gen = */ 1,
+                /* slot_n_ctx = */ 64, /* n_predict_max = */ 16,
+                /* n_indent = */ 0, /* ctx_shift = */ false, stops);
+        t.assert_true("partial stop keeps generating", probe.step(10, "alpha "));
+        t.assert_true("full stop halts on completing token", !probe.step(11, "beta suffix"));
+        t.assert_equal("live caller string untouched", std::string("prefix "), live_text);
+    }
+
+    // 2. Incomplete UTF-8 bytes defer stop check until multi-byte sequence completes
+    {
+        const std::vector<std::string> stops = {"\xC3\xA9!"}; // "é!"
+        server_lookahead_stop_probe probe(
+                nullptr, "", 0, false, 0,
+                4, 1, 64, 16, 0, false, stops);
+        t.assert_true("leading UTF-8 byte continues", probe.step(20, "\xC3"));
+        t.assert_true("trailing UTF-8 byte + bang triggers full stop", !probe.step(21, "\xA9!"));
+    }
+
+    // 3. Exact n_predict budget stop
+    {
+        server_lookahead_stop_probe probe(
+                nullptr, "", 0, false, 0,
+                4, /* n_gen = */ 1, /* slot_n_ctx = */ 64, /* n_predict_max = */ 3,
+                0, false, {});
+        t.assert_true("step 2 of 3 continues", probe.step(30, "a"));
+        t.assert_true("step 3 of 3 stops at n_predict", !probe.step(31, "b"));
+    }
+
+    // 4. Context limit stop when !ctx_shift and prompt_tokens + 1 >= slot_n_ctx
+    {
+        server_lookahead_stop_probe probe(
+                nullptr, "", 0, false, 0,
+                /* prompt_tokens = */ 7, /* n_gen = */ 1, /* slot_n_ctx = */ 10, /* n_predict_max = */ -1,
+                0, /* ctx_shift = */ false, {});
+        t.assert_true("pos 8 + 1 < 10 continues", probe.step(40, "x"));
+        t.assert_true("pos 9 + 1 >= 10 stops cleanly", !probe.step(41, "y"));
+    }
+
+    // 5. Indentation stop (n_indent) after newline, including partial-stop newline deferral
+    {
+        const std::vector<std::string> stops = {"STOP\n    keep"};
+        server_lookahead_stop_probe probe(
+                nullptr, "", 0, /* has_new_line = */ false, 0,
+                4, 1, 64, 16, /* n_indent = */ 4, false, stops);
+        t.assert_true("partial antiprompt containing newline defers has_new_line", probe.step(50, "STOP\n"));
+        t.assert_true("non-matching flush activates has_new_line", probe.step(51, "    ok\n"));
+        t.assert_true("advance past first newline", probe.step(52, ""));
+        t.assert_true("advance past second newline", probe.step(53, ""));
+        t.assert_true("subsequent dedented line < 4 spaces stops", !probe.step(54, "x = 2"));
+    }
+}
+
 static void test_server_lookahead_reference(testing & t) {
     t.test("batch and window", [&](testing & t) {
         server_lookahead_reference state(320, 5, 4, 2);
@@ -2947,6 +3007,7 @@ int main(int argc, char ** argv) {
     t.test("server_batch_memberships",         test_server_batch_memberships);
     t.test("server_lookahead_reference",       test_server_lookahead_reference);
     t.test("lookahead_window_stage",            test_lookahead_window_stage);
+    t.test("lookahead_stop_probe",              test_lookahead_stop_probe);
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
