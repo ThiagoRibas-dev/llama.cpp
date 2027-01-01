@@ -1542,6 +1542,11 @@ private:
         }
 
         if (params_base.lookahead.mode == COMMON_LOOKAHEAD_MODE_REFERENCE) {
+            if (llama_model_n_swa(model_tgt) > 0 && !params_base.swa_full &&
+                    !llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt)) {
+                SRV_ERR("%s", "lookahead reference mode on sliding-window attention (SWA) models requires --swa-full\n");
+                return false;
+            }
             if (!llama_lookahead_context_supported(ctx_tgt) || decision.type != COMMON_DECISION_TYPE_NONE || has_cap_tts()) {
                 SRV_ERR("%s", "lookahead reference mode is unsupported for this model or context configuration\n");
                 return false;
@@ -1559,9 +1564,9 @@ private:
                         (int) admission);
                 return false;
             }
-            SRV_INF("lookahead reference mode ready: W = %d, J = %d, G = %d, seq_capacity = %" PRIu64 ", max_round_rows = %" PRIu64 "\n",
+            SRV_INF("lookahead reference mode ready: W = %d, J = %d, G = %d, seq_capacity = %" PRIu64 ", max_round_rows = %" PRIu64 ", swa_full = '%s'\n",
                     params_base.lookahead.window, params_base.lookahead.ngram_size, params_base.lookahead.ngram_pool,
-                    budget.sequence_ids, budget.batch_rows);
+                    budget.sequence_ids, budget.batch_rows, params_base.swa_full ? "true" : "false");
         }
 
         slots.clear();

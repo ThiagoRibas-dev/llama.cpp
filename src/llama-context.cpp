@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-memory.h"
@@ -5640,19 +5641,44 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
 bool llama_get_lookahead_kv_cells(const llama_context * ctx, uint32_t * total_cells, uint32_t * free_cells) {
     if (!ctx || !total_cells || !free_cells || total_cells == free_cells || !ctx->get_cparams().kv_unified) return false;
     const auto * mem = ctx->get_memory();
-    if (!mem || typeid(*mem) != typeid(llama_kv_cache)) return false;
-    const auto * kv = static_cast<const llama_kv_cache *>(mem);
-    if (!kv->supports_lookahead_cell_snapshot()) return false;
-    const auto & cells = kv->get_cells(0);
-    *total_cells = cells.size();
-    *free_cells = cells.size() - cells.get_used();
-    return true;
+    if (!mem) return false;
+    if (typeid(*mem) == typeid(llama_kv_cache)) {
+        const auto * kv = static_cast<const llama_kv_cache *>(mem);
+        if (!kv->supports_lookahead_cell_snapshot()) return false;
+        const auto & cells = kv->get_cells(0);
+        *total_cells = cells.size();
+        *free_cells = cells.size() - cells.get_used();
+        return true;
+    }
+    if (typeid(*mem) == typeid(llama_kv_cache_iswa)) {
+        const auto * iswa = static_cast<const llama_kv_cache_iswa *>(mem);
+        const auto * kv_base = iswa->get_base();
+        const auto * kv_swa  = iswa->get_swa();
+        if (!kv_base || !kv_swa ||
+            !kv_base->supports_lookahead_cell_snapshot() ||
+            !kv_swa->supports_lookahead_cell_snapshot()) {
+            return false;
+        }
+        const auto & cells_base = kv_base->get_cells(0);
+        const auto & cells_swa  = kv_swa->get_cells(0);
+        if (cells_base.size() != cells_swa.size()) return false;
+        const uint32_t free_base = cells_base.size() - cells_base.get_used();
+        const uint32_t free_swa  = cells_swa.size() - cells_swa.get_used();
+        *total_cells = cells_base.size();
+        *free_cells  = std::min(free_base, free_swa);
+        return true;
+    }
+    return false;
 }
 
 bool llama_lookahead_context_supported(const llama_context * ctx) {
     if (!ctx) return false;
     const auto & model = ctx->get_model();
     const auto & p = ctx->get_cparams();
+    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH ||
+        model.arch == LLM_ARCH_HY_V4_NEXT_DFLY || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        return false;
+    }
     if (model.no_alloc() || llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model) ||
         llama_model_is_diffusion(&model) || llama_model_has_encoder(&model) || !llama_model_has_decoder(&model) ||
         model.hparams.n_pos_per_embd() != 1 || p.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || !p.causal_attn ||

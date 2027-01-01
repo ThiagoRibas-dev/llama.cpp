@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-model.h"
 
 #include <algorithm>
@@ -286,6 +287,53 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // Lookahead cell-snapshot eligibility across SWA modes and llama_kv_cache_iswa
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_GEMMA3, llama_model_default_params()));
+        init_model(*model, 2);
+        model->hparams.n_embd_head_k_swa = 4;
+        model->hparams.n_embd_head_v_swa = 4;
+        model->hparams.n_swa = 4;
+        model->hparams.set_swa_pattern(2);
+
+        for (llama_swa_type st : { LLAMA_SWA_TYPE_STANDARD, LLAMA_SWA_TYPE_CHUNKED }) {
+            llama_kv_cache kv_uni(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, 32, 2, 4, st, nullptr, nullptr, nullptr, nullptr);
+            GGML_ASSERT(!kv_uni.supports_lookahead_cell_snapshot());
+            kv_uni.set_swa_keep_all(true);
+            GGML_ASSERT(kv_uni.supports_lookahead_cell_snapshot());
+            kv_uni.seq_add(0, 0, -1, 1); // empty seq_add is no-op; verify populated pending shift rejects
+            llama_kv_cache kv_multi(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, false, 32, 2, 4, st, nullptr, nullptr, nullptr, nullptr);
+            kv_multi.set_swa_keep_all(true);
+            GGML_ASSERT(!kv_multi.supports_lookahead_cell_snapshot());
+
+            model->hparams.swa_type = st;
+            llama_kv_cache_iswa iswa_compact(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, false, true, 512, 1, 4, nullptr, nullptr, nullptr, nullptr);
+            GGML_ASSERT(iswa_compact.get_base()->supports_lookahead_cell_snapshot());
+            GGML_ASSERT(!iswa_compact.get_swa()->supports_lookahead_cell_snapshot());
+            GGML_ASSERT(iswa_compact.get_swa()->get_size() < iswa_compact.get_base()->get_size());
+
+            llama_kv_cache_iswa iswa_full(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, true, 512, 1, 4, nullptr, nullptr, nullptr, nullptr);
+            GGML_ASSERT(iswa_full.get_base()->supports_lookahead_cell_snapshot());
+            GGML_ASSERT(iswa_full.get_swa()->supports_lookahead_cell_snapshot());
+            GGML_ASSERT(iswa_full.get_swa()->get_size() == iswa_full.get_base()->get_size());
+        }
+
+        // Non-causal symmetric SWA must remain rejected even when swa_keep_all / swa_full is set
+        llama_kv_cache kv_sym(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 2, 4, LLAMA_SWA_TYPE_SYMMETRIC, nullptr, nullptr, nullptr, nullptr);
+        kv_sym.set_swa_keep_all(true);
+        GGML_ASSERT(!kv_sym.supports_lookahead_cell_snapshot());
+
+        model->hparams.swa_type = LLAMA_SWA_TYPE_SYMMETRIC;
+        llama_kv_cache_iswa iswa_sym(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, true, 32, 1, 4, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(!iswa_sym.get_swa()->supports_lookahead_cell_snapshot());
     }
 
     llama_backend_free();

@@ -189,11 +189,22 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
+
+        // On SWA models (passed with --swa-full), omitting --swa-full must fail closed at startup
+        if (params.swa_full) {
+            auto p = base_la;
+            p.swa_full = false;
+            server_context server;
+            if (server.load_model(p)) {
+                fprintf(stderr, "expected lookahead startup rejection for SWA model without --swa-full\n");
+                return 1;
+            }
+        }
     }
 
     // 3. In-process baseline vs lookahead parity, multi-request session reset, and real decode-abort quarantine
     const std::function<bool()> never_stop = []() { return false; };
-    const std::string prompt_rep = "Repeat exactly: alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta";
+    const std::string prompt_rep = "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta";
     const std::string prompt_2   = "The capital of France is";
 
     std::string baseline_out_1;
@@ -219,7 +230,7 @@ int main(int argc, char ** argv) {
         std::thread loop_thread([&]() { server.start_loop(); });
 
         auto req1 = make_req("/completion", json{
-            {"prompt", prompt_rep}, {"n_predict", 24}, {"temperature", 0.0}, {"top_k", 1}, {"seed", 7}
+            {"prompt", prompt_rep}, {"n_predict", 28}, {"temperature", 0.0}, {"top_k", 1}, {"seed", 7}
         }.dump(), never_stop);
         auto res1 = routes.post_completions(req1);
         auto req2 = make_req("/completion", json{
@@ -280,7 +291,7 @@ int main(int argc, char ** argv) {
         }
 
         auto req1 = make_req("/completion", json{
-            {"prompt", prompt_rep}, {"n_predict", 24}, {"temperature", 0.0}, {"top_k", 1}, {"seed", 7}
+            {"prompt", prompt_rep}, {"n_predict", 28}, {"temperature", 0.0}, {"top_k", 1}, {"seed", 7}
         }.dump(), never_stop);
         auto res1 = routes.post_completions(req1);
 

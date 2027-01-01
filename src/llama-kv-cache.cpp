@@ -1402,7 +1402,11 @@ uint32_t llama_kv_cache::get_n_stream() const {
 }
 
 bool llama_kv_cache::supports_lookahead_cell_snapshot() const {
-    return n_stream == 1 && n_swa == 0 && !is_indexer && !other &&
+    const bool swa_ok =
+        (n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE) ||
+        (n_swa > 0 && swa_keep_all &&
+         (swa_type == LLAMA_SWA_TYPE_STANDARD || swa_type == LLAMA_SWA_TYPE_CHUNKED));
+    return n_stream == 1 && swa_ok && !is_indexer && !other &&
            v_cells_impl.use_count() == 1 && sc_info.empty() && !get_has_shift();
 }
 

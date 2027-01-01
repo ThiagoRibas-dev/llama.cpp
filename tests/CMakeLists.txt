@@ -477,6 +477,7 @@ llama_build_and_test(test-lookahead-commit.cpp LABEL behavior LINK llama)
 
 # No model is downloaded automatically.
 set(LLAMA_LOOKAHEAD_TEST_MODEL "" CACHE FILEPATH "Local GGUF for optional lookahead CTests")
+set(LLAMA_LOOKAHEAD_SWA_TEST_MODEL "" CACHE FILEPATH "Local SWA GGUF for optional SWA lookahead CTests")
 if (LLAMA_TESTS_HAVE_MTMD)
     llama_build(test-lookahead-serial.cpp LINK llama-common mtmd)
     llama_build(test-lookahead-rounds.cpp LINK llama-common mtmd)
@@ -544,6 +545,35 @@ if (LLAMA_TESTS_HAVE_MTMD)
             set_property(TEST lookahead-model-server-http PROPERTY LABELS behavior)
         endif()
     endif()
-elseif (LLAMA_LOOKAHEAD_TEST_MODEL)
-    message(FATAL_ERROR "LLAMA_LOOKAHEAD_TEST_MODEL requires a tools or standalone mtmd build")
+    if (LLAMA_LOOKAHEAD_SWA_TEST_MODEL)
+        if (NOT EXISTS "${LLAMA_LOOKAHEAD_SWA_TEST_MODEL}")
+            message(FATAL_ERROR "LLAMA_LOOKAHEAD_SWA_TEST_MODEL does not exist")
+        endif()
+        if (TARGET test-lookahead-server-context)
+            llama_test(test-lookahead-server-context NAME lookahead-swa-model-server-context LABEL behavior
+                ARGS -m "${LLAMA_LOOKAHEAD_SWA_TEST_MODEL}" --swa-full -c 512 -b 128 -ub 128 -t 2)
+        endif()
+        llama_test(test-lookahead-serial NAME lookahead-swa-model-serial LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_SWA_TEST_MODEL}" --swa-full -p "The capital of France is" -c 512 -b 128 -ub 128 -t 2)
+        llama_test(test-lookahead-rounds NAME lookahead-swa-model-rounds LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_SWA_TEST_MODEL}" --swa-full -p "The capital of France is" -n 24 -c 512 -b 128 -ub 128 -t 2)
+        llama_test(test-lookahead-sampling NAME lookahead-swa-model-sampler LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_SWA_TEST_MODEL}" --swa-full -p "The capital of France is" -n 24 -c 512 -b 128 -ub 128 -t 2)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        add_test(NAME lookahead-swa-model-long-prompt
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-lookahead-long-prompt.py
+                --rounds $<TARGET_FILE:test-lookahead-rounds> --serial $<TARGET_FILE:test-lookahead-serial>
+                --model "${LLAMA_LOOKAHEAD_SWA_TEST_MODEL}" --swa-full --min-tokens 540)
+        set_property(TEST lookahead-swa-model-long-prompt PROPERTY LABELS behavior)
+        if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
+            add_test(NAME lookahead-swa-model-server-http
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-lookahead-server-http.py
+                    --server $<TARGET_FILE:llama-server>
+                    --model "${LLAMA_LOOKAHEAD_SWA_TEST_MODEL}"
+                    --swa-full --swa-window 512)
+            set_property(TEST lookahead-swa-model-server-http PROPERTY LABELS behavior)
+        endif()
+    endif()
+elseif (LLAMA_LOOKAHEAD_TEST_MODEL OR LLAMA_LOOKAHEAD_SWA_TEST_MODEL)
+    message(FATAL_ERROR "LLAMA_LOOKAHEAD_TEST_MODEL / LLAMA_LOOKAHEAD_SWA_TEST_MODEL requires a tools or standalone mtmd build")
 endif()

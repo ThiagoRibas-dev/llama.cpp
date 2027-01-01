@@ -125,7 +125,9 @@ class ServerProc:
             conn.close()
 
 
-def expect_cli_failure(binary: str, model: str, extra_args: list[str], label: str) -> None:
+def expect_cli_failure(
+    binary: str, model: str, extra_args: list[str], label: str, expected_substr: str | None = None
+) -> None:
     port = alloc_port()
     cmd = [
         binary, "-m", model,
@@ -137,6 +139,8 @@ def expect_cli_failure(binary: str, model: str, extra_args: list[str], label: st
         raise AssertionError(f"Expected non-zero exit for {label}, got 0:\n{proc.stdout}")
     if proc.returncode < 0:
         raise AssertionError(f"Process crashed with signal {-proc.returncode} for {label}:\n{proc.stdout}")
+    if expected_substr is not None and expected_substr not in proc.stdout:
+        raise AssertionError(f"Expected '{expected_substr}' in output for {label}:\n{proc.stdout}")
 
 
 def parse_metric(metrics_text: str, suffix: str) -> float:
@@ -154,30 +158,44 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", required=True)
     ap.add_argument("--model", required=True)
+    ap.add_argument("--swa-full", action="store_true")
+    ap.add_argument("--swa-window", type=int, default=0)
     args = ap.parse_args()
+
+    swa_args = ["--swa-full"] if args.swa_full else []
 
     # 1. Invalid CLI startup combinations fail cleanly (non-zero, no signal crash)
     invalid_cli_cases = [
-        (["--lookahead-mode", "invalid"], "invalid mode"),
-        (["--lookahead-mode", "reference", "--parallel", "2"], "parallel != 1"),
-        (["--lookahead-mode", "reference", "--no-kv-unified"], "no-kv-unified"),
-        (["--lookahead-mode", "reference", "--context-shift"], "context-shift"),
-        (["--lookahead-mode", "reference", "--cache-reuse", "64"], "cache-reuse"),
-        (["--lookahead-mode", "reference", "--backend-sampling"], "backend-sampling"),
-        (["--lookahead-mode", "reference", "--embedding"], "embedding"),
-        (["--lookahead-mode", "reference", "--reranking"], "reranking"),
-        (["--lookahead-mode", "reference", "--spec-type", "ngram-simple"], "linear speculative"),
-        (["--lookahead-mode", "reference", "-b", "32", "-ub", "32"], "batch < round rows"),
+        (["--lookahead-mode", "invalid"] + swa_args, "invalid mode"),
+        (["--lookahead-mode", "reference", "--parallel", "2"] + swa_args, "parallel != 1"),
+        (["--lookahead-mode", "reference", "--no-kv-unified"] + swa_args, "no-kv-unified"),
+        (["--lookahead-mode", "reference", "--context-shift"] + swa_args, "context-shift"),
+        (["--lookahead-mode", "reference", "--cache-reuse", "64"] + swa_args, "cache-reuse"),
+        (["--lookahead-mode", "reference", "--backend-sampling"] + swa_args, "backend-sampling"),
+        (["--lookahead-mode", "reference", "--embedding"] + swa_args, "embedding"),
+        (["--lookahead-mode", "reference", "--reranking"] + swa_args, "reranking"),
+        (["--lookahead-mode", "reference", "--spec-type", "ngram-simple"] + swa_args, "linear speculative"),
+        (["--lookahead-mode", "reference", "-b", "32", "-ub", "32"] + swa_args, "batch < round rows"),
     ]
     for cli_args, label in invalid_cli_cases:
         expect_cli_failure(args.server, args.model, cli_args, label)
 
-    rep_prompt = "Repeat exactly: alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta"
+    if args.swa_full:
+        expect_cli_failure(
+            args.server,
+            args.model,
+            ["--lookahead-mode", "reference"],
+            "SWA model without --swa-full",
+            expected_substr="requires --swa-full",
+        )
+
+    rep_prompt = "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta"
+    pen_prompt = "Repeat exactly: alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta"
     stop_prompt = rep_prompt
     cap_prompt = "The capital of France is"
 
     # 2. Collect baseline reference outputs (lookahead off, parallel 1)
-    with ServerProc(args.server, args.model, ["-np", "1"], n_ctx=256) as base:
+    with ServerProc(args.server, args.model, ["-np", "1"] + swa_args, n_ctx=256) as base:
         st, base_rep = base.post_json("/completion", {
             "prompt": rep_prompt, "n_predict": 32, "temperature": 0.0, "top_k": 1, "seed": 42,
             "return_tokens": True, "cache_prompt": False
@@ -185,7 +203,7 @@ def main() -> int:
         assert st == 200, base_rep
 
         st, base_pen = base.post_json("/completion", {
-            "prompt": rep_prompt, "n_predict": 24, "temperature": 0.0, "top_k": 1, "seed": 42,
+            "prompt": pen_prompt, "n_predict": 24, "temperature": 0.0, "top_k": 1, "seed": 42,
             "repeat_penalty": 1.15, "repeat_last_n": 32,
             "frequency_penalty": 0.1, "presence_penalty": 0.1,
             "return_tokens": True, "cache_prompt": False
@@ -225,7 +243,7 @@ def main() -> int:
         assert st == 200, base_chat
 
     # 3. Default reference parameters (W=15, J=5, G=15): verify /props, parity, penalties, logit_bias, acceptance, and /metrics
-    with ServerProc(args.server, args.model, ["--lookahead-mode", "reference"], n_ctx=256) as la_default:
+    with ServerProc(args.server, args.model, ["--lookahead-mode", "reference"] + swa_args, n_ctx=256) as la_default:
         st, props_raw = la_default.get("/props")
         assert st == 200, props_raw
         props = json.loads(props_raw)
@@ -242,7 +260,7 @@ def main() -> int:
         assert la_rep_def["timings"]["draft_n_accepted"] > 0, la_rep_def["timings"]
 
         st, la_pen_def = la_default.post_json("/completion", {
-            "prompt": rep_prompt, "n_predict": 24, "temperature": 0.0, "top_k": 1, "seed": 42,
+            "prompt": pen_prompt, "n_predict": 24, "temperature": 0.0, "top_k": 1, "seed": 42,
             "repeat_penalty": 1.15, "repeat_last_n": 32,
             "frequency_penalty": 0.1, "presence_penalty": 0.1,
             "return_tokens": True, "cache_prompt": False
@@ -273,7 +291,7 @@ def main() -> int:
         "--lookahead-window", "4",
         "--lookahead-ngram-size", "4",
         "--lookahead-ngram-pool", "4",
-    ]
+    ] + swa_args
     with ServerProc(args.server, args.model, la_compact_args, n_ctx=256) as la:
         # 4a. Non-streaming & SSE streaming parity on repetitive prompt
         st, rep_json = la.post_json("/completion", {
@@ -384,7 +402,7 @@ def main() -> int:
         assert post_cancel["timings"]["draft_n_accepted"] > 0
 
     # 5. Near-n_ctx graceful capacity fallback (pos + J - 1 >= n_ctx falls back to 1-token decode without error)
-    with ServerProc(args.server, args.model, ["-np", "1"], n_ctx=48) as base_tight:
+    with ServerProc(args.server, args.model, ["-np", "1"] + swa_args, n_ctx=48) as base_tight:
         st, tight_base = base_tight.post_json("/completion", {
             "prompt": rep_prompt, "n_predict": 64, "temperature": 0.0, "top_k": 1, "seed": 42
         })
@@ -398,6 +416,42 @@ def main() -> int:
         assert tight_la["content"] == tight_base["content"], (tight_la["content"], tight_base["content"])
         st, _ = la_tight.get("/health")
         assert st == 200
+
+    # 6. Optional post-SWA-window (pos > n_swa) + sequential prefix-reuse greedy parity
+    if args.swa_window > 0:
+        swa_ctx = args.swa_window + 256
+        past_prefix = "alpha beta gamma delta " * ((args.swa_window // 4) + 8)
+        past_prompt_a = past_prefix + "alpha beta gamma delta"
+        past_prompt_b = past_prefix + "gamma delta alpha beta"
+        with ServerProc(args.server, args.model, ["-np", "1"] + swa_args, n_ctx=swa_ctx) as base_swa:
+            st, base_a = base_swa.post_json("/completion", {
+                "prompt": past_prompt_a, "n_predict": 32, "temperature": 0.0, "top_k": 1, "seed": 42,
+                "return_tokens": True, "cache_prompt": True
+            })
+            assert st == 200 and base_a["tokens_evaluated"] > args.swa_window, base_a
+            st, base_b = base_swa.post_json("/completion", {
+                "prompt": past_prompt_b, "n_predict": 32, "temperature": 0.0, "top_k": 1, "seed": 42,
+                "return_tokens": True, "cache_prompt": True
+            })
+            assert st == 200, base_b
+
+        with ServerProc(args.server, args.model, la_compact_args, n_ctx=swa_ctx) as la_swa:
+            st, la_a = la_swa.post_json("/completion", {
+                "prompt": past_prompt_a, "n_predict": 32, "temperature": 0.0, "top_k": 1, "seed": 42,
+                "return_tokens": True, "cache_prompt": True
+            })
+            assert st == 200, la_a
+            assert la_a["tokens"] == base_a["tokens"], (la_a["tokens"], base_a["tokens"])
+            assert la_a["timings"].get("draft_n_accepted", 0) > 0, la_a["timings"]
+
+            st, la_b = la_swa.post_json("/completion", {
+                "prompt": past_prompt_b, "n_predict": 32, "temperature": 0.0, "top_k": 1, "seed": 42,
+                "return_tokens": True, "cache_prompt": True
+            })
+            assert st == 200, la_b
+            assert la_b["tokens"] == base_b["tokens"], (la_b["tokens"], base_b["tokens"])
+            assert la_b["tokens_cached"] > args.swa_window, la_b
+            assert la_b["timings"].get("draft_n_accepted", 0) > 0, la_b["timings"]
 
     print("llama-server lookahead HTTP/SSE integration tests passed")
     return 0

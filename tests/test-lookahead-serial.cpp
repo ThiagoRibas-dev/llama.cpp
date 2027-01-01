@@ -36,6 +36,9 @@ int main(int argc, char ** argv) {
     if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model) || llama_model_has_encoder(model)) {
         fprintf(stderr, "serial lookahead test currently requires a causal pure-attention model\n"); return 1;
     }
+    if (llama_model_n_swa(model) > 0 && !params.swa_full) {
+        fprintf(stderr, "SWA models require --swa-full for lookahead cell-snapshot support\n"); return 1;
+    }
     const auto vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const auto prompt = common_tokenize(coupled, params.prompt.empty() ? "The capital of France is" : params.prompt, true, true);
@@ -75,6 +78,16 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "non-unified cache should be unknown\n"); return 1;
     }
     nonunified.reset();
+    if (llama_model_n_swa(model) > 0) {
+        auto compact_swa_params = serial_params;
+        compact_swa_params.swa_full = false;
+        std::unique_ptr<llama_context, decltype(&llama_free)> compact_swa(
+                llama_init_from_model(model, compact_swa_params), llama_free);
+        if (!compact_swa || llama_lookahead_context_supported(compact_swa.get()) ||
+                server_lookahead_context_capacity(compact_swa.get(), llama_n_ctx_seq(compact_swa.get())).kv_available_known) {
+            fprintf(stderr, "compact SWA cache without --swa-full should fail closed\n"); return 1;
+        }
+    }
     // Exercise holes in a real cache: non-contiguous allocation can reuse
     // empty cells, but the count itself still is not a reservation.
     if (prompt.size() >= 5) {
@@ -172,6 +185,18 @@ int main(int argc, char ** argv) {
 
     int checked = 0;
     double worst = 0.0;
+    auto eval_serial_history = [&](const std::vector<llama_token> & history) -> bool {
+        if (history.size() <= prompt.size()) return false;
+        llama_memory_clear(llama_get_memory(serial.get()), true);
+        if (!lookahead_test_eval_prompt(serial.get(), prompt)) return false;
+        common_batch serial_batch(serial.get());
+        for (size_t i = prompt.size(); i < history.size(); ++i) {
+            serial_batch.clear();
+            serial_batch.add(history[i], (llama_pos) i, 0, i + 1 == history.size());
+            if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, serial_batch.get()) != 0) return false;
+        }
+        return true;
+    };
     for (size_t row = 0; row < plan.rows.size(); ++row) {
         if (!plan.rows[row].output) continue;
         // Derive the expected causal path from the logical window/candidates,
@@ -199,13 +224,7 @@ int main(int argc, char ** argv) {
         if (!found || plan.rows[row].pos != (llama_pos) history.size() - 1) {
             fprintf(stderr, "invalid logical output path at row %zu\n", row); return 1;
         }
-        llama_memory_clear(llama_get_memory(serial.get()), true);
-        common_batch serial_batch(serial.get());
-        for (size_t i = 0; i < history.size(); ++i) {
-            serial_batch.clear();
-            serial_batch.add(history[i], (llama_pos) i, 0, i + 1 == history.size());
-            if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, serial_batch.get()) != 0) return 1;
-        }
+        if (!eval_serial_history(history)) return 1;
         const float * actual = llama_get_logits_ith(coupled, (int32_t) row);
         const float * expected = llama_get_logits_ith(serial.get(), -1);
         if (!actual || !expected) { fprintf(stderr, "missing logits for row %zu\n", row); return 1; }
@@ -270,13 +289,7 @@ int main(int argc, char ** argv) {
         common_batch next(coupled);
         next.add(history.back(), (llama_pos) history.size() - 1, seq, true);
         if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, next.get()) != 0) return 1;
-        llama_memory_clear(llama_get_memory(serial.get()), true);
-        common_batch linear(serial.get());
-        for (size_t i = 0; i < history.size(); ++i) {
-            linear.clear();
-            linear.add(history[i], (llama_pos) i, 0, i + 1 == history.size());
-            if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, linear.get()) != 0) return 1;
-        }
+        if (!eval_serial_history(history)) return 1;
         const float * observed = llama_get_logits_ith(coupled, 0);
         const float * expected = llama_get_logits_ith(serial.get(), -1);
         if (!observed || !expected) { fprintf(stderr, "missing continuation logits\n"); return 1; }
@@ -317,13 +330,7 @@ int main(int argc, char ** argv) {
     common_batch probe(coupled);
     probe.add(committed.back(), round_start + 2, 0, true);
     if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, probe.get()) != 0) return 1;
-    llama_memory_clear(llama_get_memory(serial.get()), true);
-    common_batch committed_linear(serial.get());
-    for (size_t i = 0; i < committed.size(); ++i) {
-        committed_linear.clear();
-        committed_linear.add(committed[i], (llama_pos) i, 0, i + 1 == committed.size());
-        if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, committed_linear.get()) != 0) return 1;
-    }
+    if (!eval_serial_history(committed)) return 1;
     const float * committed_logits = llama_get_logits_ith(coupled, 0);
     const float * serial_logits = llama_get_logits_ith(serial.get(), -1);
     if (!committed_logits || !serial_logits) return 1;
@@ -354,12 +361,7 @@ int main(int argc, char ** argv) {
     common_batch full_probe(coupled);
     full_probe.add(committed.back(), next_round + 3, 0, true);
     if (llama_process(coupled, LLAMA_PROCESS_TYPE_DECODE, full_probe.get()) != 0) return 1;
-    llama_memory_clear(llama_get_memory(serial.get()), true);
-    for (size_t i = 0; i < committed.size(); ++i) {
-        committed_linear.clear();
-        committed_linear.add(committed[i], (llama_pos) i, 0, i + 1 == committed.size());
-        if (llama_process(serial.get(), LLAMA_PROCESS_TYPE_DECODE, committed_linear.get()) != 0) return 1;
-    }
+    if (!eval_serial_history(committed)) return 1;
     committed_logits = llama_get_logits_ith(coupled, 0);
     serial_logits = llama_get_logits_ith(serial.get(), -1);
     if (!committed_logits || !serial_logits) return 1;

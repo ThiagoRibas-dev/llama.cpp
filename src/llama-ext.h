@@ -59,8 +59,10 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
-// Snapshot of physically empty cells in an ordinary, non-SWA, unified KV
-// cache. False for unknown/unsupported memory and pending shifts. Outputs are
+// Snapshot of physically empty cells in a non-evicting unified attention KV
+// cache (ordinary non-SWA llama_kv_cache, or full-size --swa-full
+// llama_kv_cache_iswa with causal STANDARD/CHUNKED SWA). False for compact
+// evicting SWA, unknown/unsupported memory, and pending shifts. Outputs are
 // untouched on failure. Context-thread only: this is NOT a reservation and
 // cannot guarantee that a later decode succeeds.
 LLAMA_API bool llama_get_lookahead_kv_cells(
