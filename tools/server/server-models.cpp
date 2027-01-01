@@ -2528,9 +2528,35 @@ static uint32_t resolve_slot_context_length(const server_model_meta & meta, cons
     }
 
     std::string kv_unified_str;
-    bool kv_unified = meta.preset.get_option("LLAMA_ARG_KV_UNIFIED", kv_unified_str)
+    const bool has_kv_unified_preset = meta.preset.get_option("LLAMA_ARG_KV_UNIFIED", kv_unified_str);
+    bool kv_unified = has_kv_unified_preset
         ? common_arg_utils::is_truthy(kv_unified_str)
         : params.kv_unified;
+
+    std::string lookahead_mode_str;
+    bool lookahead_enabled = params.lookahead.is_enabled();
+    if (meta.preset.get_option("LLAMA_ARG_LOOKAHEAD_MODE", lookahead_mode_str)) {
+        if (lookahead_mode_str == "off") {
+            lookahead_enabled = false;
+        } else if (lookahead_mode_str == "reference") {
+            lookahead_enabled = true;
+        } else {
+            return 0;
+        }
+    }
+
+    if (lookahead_enabled) {
+        if (n_parallel < 0) {
+            n_parallel = 1;
+        }
+        if (n_parallel != 1) {
+            return 0;
+        }
+        if ((has_kv_unified_preset || params.kv_unified_explicit) && !kv_unified) {
+            return 0;
+        }
+        kv_unified = true;
+    }
 
     if (n_parallel < 0) {
         // --parallel auto: the child starts 4 slots over a unified KV cache

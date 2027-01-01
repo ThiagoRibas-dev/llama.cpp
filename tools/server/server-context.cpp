@@ -79,6 +79,86 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
+bool server_prepare_lookahead_params(common_params & params) {
+    if (!params.lookahead.is_enabled()) {
+        return true;
+    }
+    if (params.lookahead.mode != COMMON_LOOKAHEAD_MODE_REFERENCE) {
+        SRV_ERR("unsupported lookahead mode %d\n", (int) params.lookahead.mode);
+        return false;
+    }
+    const int32_t w = params.lookahead.window;
+    const int32_t j = params.lookahead.ngram_size;
+    const int32_t g = params.lookahead.ngram_pool;
+    if (w < 1 || w > 128 || j < 3 || j > 32 || g < 1 || g > 128) {
+        SRV_ERR("invalid lookahead dimensions (W=%d, J=%d, G=%d)\n", w, j, g);
+        return false;
+    }
+    if (params.n_parallel < 0) {
+        params.n_parallel = 1;
+    }
+    if (params.n_parallel != 1) {
+        SRV_ERR("lookahead reference mode requires --parallel 1 (got %d)\n", params.n_parallel);
+        return false;
+    }
+    if (params.kv_unified_explicit && !params.kv_unified) {
+        SRV_ERR("%s", "lookahead reference mode requires --kv-unified (--no-kv-unified is unsupported)\n");
+        return false;
+    }
+    params.kv_unified = true;
+
+    const bool has_linear_spec = params.speculative.has_dft() ||
+        params.speculative.has_synth() ||
+        std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                    [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+    if (has_linear_spec) {
+        SRV_ERR("%s", "lookahead reference mode cannot be combined with linear speculative decoding\n");
+        return false;
+    }
+    if (params.embedding || params.pooling_type == LLAMA_POOLING_TYPE_RANK) {
+        SRV_ERR("%s", "lookahead reference mode is incompatible with --embedding and --reranking\n");
+        return false;
+    }
+    if (!params.mmproj.path.empty()) {
+        SRV_ERR("%s", "lookahead reference mode is incompatible with multimodal --mmproj\n");
+        return false;
+    }
+    if (params.ctx_shift) {
+        SRV_ERR("%s", "lookahead reference mode is incompatible with --context-shift\n");
+        return false;
+    }
+    if (params.n_cache_reuse > 0) {
+        SRV_ERR("%s", "lookahead reference mode is incompatible with --cache-reuse\n");
+        return false;
+    }
+    if (!params.lora_adapters.empty()) {
+        SRV_ERR("%s", "lookahead reference mode is incompatible with --lora\n");
+        return false;
+    }
+    if (params.sampling.backend_sampling) {
+        SRV_ERR("%s", "lookahead reference mode is incompatible with --backend-sampling\n");
+        return false;
+    }
+
+    const int32_t seq_needed             = 1 + w + g;
+    const int32_t batch_needed           = (w + g) * (j - 1);
+    const int32_t outputs_needed         = 1 + g * (j - 1) + w;
+    const int32_t outputs_per_seq_needed = j;
+    if (seq_needed > LLAMA_MAX_SEQ) {
+        SRV_ERR("lookahead sequence requirement %d exceeds LLAMA_MAX_SEQ (%d)\n", seq_needed, LLAMA_MAX_SEQ);
+        return false;
+    }
+    if (params.n_batch < batch_needed || params.n_ubatch < batch_needed) {
+        SRV_ERR("lookahead reference mode requires n_batch >= %d and n_ubatch >= %d (got n_batch=%d, n_ubatch=%d)\n",
+                batch_needed, batch_needed, params.n_batch, params.n_ubatch);
+        return false;
+    }
+    params.n_seq_capacity        = std::max(params.n_seq_capacity, seq_needed);
+    params.n_outputs_max         = std::max({params.n_outputs_max, params.n_seq_capacity, outputs_needed});
+    params.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, outputs_per_seq_needed);
+    return true;
+}
+
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
@@ -1163,78 +1243,15 @@ private:
 
         const bool is_resume = sleeping;
 
-        lookahead_quarantined.store(false, std::memory_order_release);
+        if (!is_resume) {
+            lookahead_quarantined.store(false, std::memory_order_release);
+        }
+
+        if (!server_prepare_lookahead_params(params)) {
+            return false;
+        }
 
         params_base = params;
-        int32_t lookahead_outputs_needed         = 0;
-        int32_t lookahead_outputs_per_seq_needed = 0;
-        if (params_base.lookahead.is_enabled()) {
-            if (params_base.lookahead.mode != COMMON_LOOKAHEAD_MODE_REFERENCE) {
-                SRV_ERR("unsupported lookahead mode %d\n", (int) params_base.lookahead.mode);
-                return false;
-            }
-            const int32_t w = params_base.lookahead.window;
-            const int32_t j = params_base.lookahead.ngram_size;
-            const int32_t g = params_base.lookahead.ngram_pool;
-            if (w < 1 || w > 128 || j < 3 || j > 32 || g < 1 || g > 128) {
-                SRV_ERR("invalid lookahead dimensions (W=%d, J=%d, G=%d)\n", w, j, g);
-                return false;
-            }
-            if (params_base.n_parallel < 0) {
-                params_base.n_parallel = 1;
-                params.n_parallel      = 1;
-            }
-            if (params_base.n_parallel != 1) {
-                SRV_ERR("lookahead reference mode requires --parallel 1 (got %d)\n", params_base.n_parallel);
-                return false;
-            }
-            if (params_base.kv_unified_explicit && !params_base.kv_unified) {
-                SRV_ERR("%s", "lookahead reference mode requires --kv-unified (--no-kv-unified is unsupported)\n");
-                return false;
-            }
-            params_base.kv_unified = true;
-            params.kv_unified      = true;
-
-            const bool has_linear_spec = params_base.speculative.has_dft() ||
-                params_base.speculative.has_synth() ||
-                std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
-                            [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
-            if (has_linear_spec) {
-                SRV_ERR("%s", "lookahead reference mode cannot be combined with linear speculative decoding\n");
-                return false;
-            }
-            if (params_base.embedding || params_base.pooling_type == LLAMA_POOLING_TYPE_RANK) {
-                SRV_ERR("%s", "lookahead reference mode is incompatible with --embedding and --reranking\n");
-                return false;
-            }
-            if (!params_base.mmproj.path.empty()) {
-                SRV_ERR("%s", "lookahead reference mode is incompatible with multimodal --mmproj\n");
-                return false;
-            }
-            if (params_base.ctx_shift) {
-                SRV_ERR("%s", "lookahead reference mode is incompatible with --context-shift\n");
-                return false;
-            }
-            if (params_base.sampling.backend_sampling) {
-                SRV_ERR("%s", "lookahead reference mode is incompatible with --backend-sampling\n");
-                return false;
-            }
-
-            const int32_t seq_needed   = 1 + w + g;
-            const int32_t batch_needed = (w + g) * (j - 1);
-            lookahead_outputs_needed         = 1 + g * (j - 1) + w;
-            lookahead_outputs_per_seq_needed = j;
-            if (seq_needed > LLAMA_MAX_SEQ) {
-                SRV_ERR("lookahead sequence requirement %d exceeds LLAMA_MAX_SEQ (%d)\n", seq_needed, LLAMA_MAX_SEQ);
-                return false;
-            }
-            if (params_base.n_batch < batch_needed || params_base.n_ubatch < batch_needed) {
-                SRV_ERR("lookahead reference mode requires n_batch >= %d and n_ubatch >= %d (got n_batch=%d, n_ubatch=%d)\n",
-                        batch_needed, batch_needed, params_base.n_batch, params_base.n_ubatch);
-                return false;
-            }
-            params_base.n_seq_capacity = std::max(params_base.n_seq_capacity, seq_needed);
-        }
 
         const auto output_limits = server_output_limits(params_base);
         // Output reservation needs at least one row per context sequence,
@@ -1247,8 +1264,8 @@ private:
                     seq_capacity, LLAMA_MAX_SEQ, params_base.n_batch);
             return false;
         }
-        params_base.n_outputs_max = std::max({output_limits.total, seq_capacity, lookahead_outputs_needed});
-        params_base.n_outputs_max_per_seq = std::max(output_limits.per_seq, lookahead_outputs_per_seq_needed);
+        params_base.n_outputs_max = std::max({params_base.n_outputs_max, output_limits.total, seq_capacity});
+        params_base.n_outputs_max_per_seq = std::max(params_base.n_outputs_max_per_seq, output_limits.per_seq);
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -3937,29 +3954,46 @@ private:
             return false;
         }
 
-        server_lookahead_budget budget;
-        const auto cap = server_lookahead_context_capacity(ctx_tgt, slot.n_ctx);
-        const auto pre = server_lookahead_preflight(
-                n_vocab,
-                params_base.lookahead.window,
-                params_base.lookahead.ngram_size,
-                params_base.lookahead.ngram_pool,
-                round_start, cap, budget);
-        if (pre != server_lookahead_admission::ok) {
+        try {
+            server_lookahead_budget budget;
+            const auto cap = server_lookahead_context_capacity(ctx_tgt, slot.n_ctx);
+            const auto pre = server_lookahead_preflight(
+                    n_vocab,
+                    params_base.lookahead.window,
+                    params_base.lookahead.ngram_size,
+                    params_base.lookahead.ngram_pool,
+                    round_start, cap, budget);
+            if (pre != server_lookahead_admission::ok) {
+                session.disabled_for_task = true;
+                return false;
+            }
+
+            common_set_adapter_lora(ctx_tgt, slot.lora);
+            llama_set_embeddings(ctx_tgt, false);
+        } catch (const std::exception & e) {
+            SLT_WRN(slot, "disabling lookahead before round lease: %s\n", e.what());
+            session.disabled_for_task = true;
+            return false;
+        } catch (...) {
             session.disabled_for_task = true;
             return false;
         }
 
-        common_set_adapter_lora(ctx_tgt, slot.lora);
-        llama_set_embeddings(ctx_tgt, false);
-
-        if (!session.lease.acquire(memory)) {
-            if (session.lease.poisoned()) {
-                quarantine_lookahead_context(slot, "Lookahead sequence lease poisoned during acquisition");
-                return true;
+        try {
+            if (!session.lease.acquire(memory)) {
+                if (session.lease.poisoned()) {
+                    quarantine_lookahead_context(slot, "Lookahead sequence lease poisoned during acquisition");
+                    return true;
+                }
+                session.disabled_for_task = true;
+                return false;
             }
-            session.disabled_for_task = true;
-            return false;
+        } catch (const std::exception & e) {
+            quarantine_lookahead_context(slot, std::string("Lookahead sequence lease acquisition threw exception: ") + e.what());
+            return true;
+        } catch (...) {
+            quarantine_lookahead_context(slot, "Lookahead sequence lease acquisition threw unknown exception");
+            return true;
         }
 
         std::unique_ptr<server_lookahead_window_stage> window_stage;
@@ -4043,7 +4077,6 @@ private:
         }
 
         n_empty_consecutive = 0;
-        metrics_post_decode(0, 0, true);
 
         const auto & plan = round_batch->plan();
         llama_seq_id selected = 0;
@@ -4101,66 +4134,79 @@ private:
             return true;
         }
 
-        round_commit_t round_commit(
-                session.lease, *sampling_stage, *window_stage, memory,
-                lease_gen, ref_rev, round_start, selected, params_base.lookahead.ngram_size);
-        const auto commit_res = round_commit.commit();
         server_lookahead_committed_tokens committed;
-        if (commit_res != round_commit_t::result::committed || !round_commit.take(committed)) {
-            quarantine_lookahead_context(slot, string_format(
-                    "Lookahead round commit handoff failed (result=%d)", (int) commit_res));
+        try {
+            round_commit_t round_commit(
+                    session.lease, *sampling_stage, *window_stage, memory,
+                    lease_gen, ref_rev, round_start, selected, params_base.lookahead.ngram_size);
+            const auto commit_res = round_commit.commit();
+            if (commit_res != round_commit_t::result::committed || !round_commit.take(committed) || committed.size == 0) {
+                quarantine_lookahead_context(slot, string_format(
+                        "Lookahead round commit handoff failed (result=%d)", (int) commit_res));
+                return true;
+            }
+        } catch (const std::exception & e) {
+            quarantine_round(std::string("Lookahead round commit threw exception: ") + e.what());
+            return true;
+        } catch (...) {
+            quarantine_round("Lookahead round commit threw unknown exception");
             return true;
         }
 
-        slot.i_batch = -1;
-        const int64_t t_now = ggml_time_us();
-        slot.stats.update_gen_last();
+        try {
+            slot.i_batch = -1;
+            slot.stats.update_gen_last();
 
-        const size_t n_accepted     = committed.size - 1;
-        const size_t n_draft_tested = plan.candidates.size() * (size_t) (params_base.lookahead.ngram_size - 1);
-        if (!plan.candidates.empty()) {
-            slot.stats.n_draft_tokens      += n_draft_tested;
-            slot.stats.n_draft_accepted    += n_accepted;
-            slot.stats.n_draft_verif_steps += 1;
+            const size_t n_accepted     = committed.size - 1;
+            const size_t n_draft_tested = plan.candidates.size() * (size_t) (params_base.lookahead.ngram_size - 1);
+            if (!plan.candidates.empty()) {
+                slot.stats.n_draft_tokens      += n_draft_tested;
+                slot.stats.n_draft_accepted    += n_accepted;
+                slot.stats.n_draft_verif_steps += 1;
 
-            if (slot.n_accepted_per_pos.empty()) {
-                slot.n_accepted_per_pos.resize((size_t) (params_base.lookahead.ngram_size - 1), 0);
+                if (slot.n_accepted_per_pos.empty()) {
+                    slot.n_accepted_per_pos.resize((size_t) (params_base.lookahead.ngram_size - 1), 0);
+                }
+                for (size_t i = 0; i < n_accepted && i < slot.n_accepted_per_pos.size(); ++i) {
+                    slot.n_accepted_per_pos[i]++;
+                }
             }
-            for (size_t i = 0; i < n_accepted && i < slot.n_accepted_per_pos.size(); ++i) {
-                slot.n_accepted_per_pos[i]++;
+
+            llama_token prev_tok = root;
+            for (size_t k = 0; k < committed.size; ++k) {
+                const llama_token tok_track = prev_tok == LLAMA_TOKEN_NULL ? 0 : prev_tok;
+                slot.prompt.tokens.push_back(tok_track);
+                if (k + 1 == committed.size) {
+                    metrics_post_decode(0, 0, true);
+                }
+
+                completion_token_output result;
+                result.tok          = committed.tokens[k];
+                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                result.prob         = 1.0f;
+
+                slot.stats.n_gen += 1;
+
+                if (!process_token(result, slot)) {
+                    GGML_ASSERT(k + 1 == committed.size);
+                    slot.print_timings();
+                    send_final_response(slot);
+                    slot.release();
+                    return true;
+                }
+
+                prev_tok = committed.tokens[k];
             }
+
+            slot.print_timings_tg();
+            return true;
+        } catch (const std::exception & e) {
+            quarantine_lookahead_context(slot, std::string("Lookahead post-commit emission failed: ") + e.what());
+            return true;
+        } catch (...) {
+            quarantine_lookahead_context(slot, "Lookahead post-commit emission failed with unknown exception");
+            return true;
         }
-
-        llama_token prev_tok = root;
-        for (size_t k = 0; k < committed.size; ++k) {
-            const llama_token tok_track = prev_tok == LLAMA_TOKEN_NULL ? 0 : prev_tok;
-            slot.prompt.tokens.push_back(tok_track);
-
-            completion_token_output result;
-            result.tok          = committed.tokens[k];
-            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-            result.prob         = 1.0f;
-
-            slot.stats.n_gen += 1;
-            if (slot.stats.n_gen == 1) {
-                slot.stats.update_prompt_last();
-                slot.t_print_last = t_now;
-                slot.n_gen_last   = 0;
-            }
-
-            if (!process_token(result, slot)) {
-                GGML_ASSERT(k + 1 == committed.size);
-                slot.print_timings();
-                send_final_response(slot);
-                slot.release();
-                return true;
-            }
-
-            prev_tok = committed.tokens[k];
-        }
-
-        slot.print_timings_tg();
-        return true;
     }
 
     void update_slots() {
@@ -4216,9 +4262,18 @@ private:
             return;
         }
 
-        if (params_base.lookahead.mode == COMMON_LOOKAHEAD_MODE_REFERENCE &&
-                slots.size() == 1 && try_run_lookahead_round(slots[0])) {
-            return;
+        if (params_base.lookahead.mode == COMMON_LOOKAHEAD_MODE_REFERENCE && slots.size() == 1) {
+            try {
+                if (try_run_lookahead_round(slots[0])) {
+                    return;
+                }
+            } catch (const std::exception & e) {
+                quarantine_lookahead_context(slots[0], std::string("Unhandled lookahead round exception: ") + e.what());
+                return;
+            } catch (...) {
+                quarantine_lookahead_context(slots[0], "Unhandled lookahead round exception");
+                return;
+            }
         }
 
         try {
@@ -4807,13 +4862,15 @@ private:
 
                                 // a shared cell cannot be shifted, it would move for the other slot too
                                 const bool can_cache_reuse =
+                                    !params_base.lookahead.is_enabled() &&
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
                                     !slot.prompt.tokens.has_mtmd &&
                                     !slot.shares_cells;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
                                     SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
-                                            slot.shares_cells ? " for a prompt shared with another slot" : "", n_cache_reuse);
+                                            params_base.lookahead.is_enabled() ? " in lookahead mode" :
+                                            (slot.shares_cells ? " for a prompt shared with another slot" : ""), n_cache_reuse);
                                 }
 
                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position

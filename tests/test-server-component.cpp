@@ -2772,7 +2772,7 @@ static void test_lookahead_stop_probe(testing & t) {
 
     // 2. Incomplete UTF-8 bytes defer stop check until multi-byte sequence completes
     {
-        const std::vector<std::string> stops = {"\xC3\xA9!"}; // "é!"
+        const std::vector<std::string> stops = {"\xC3\xA9!"}; // U+00E9 ('e' with acute) + '!'
         server_lookahead_stop_probe probe(
                 nullptr, "", 0, false, 0,
                 4, 1, 64, 16, 0, false, stops);

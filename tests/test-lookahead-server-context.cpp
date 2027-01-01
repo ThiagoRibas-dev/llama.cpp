@@ -9,6 +9,7 @@
 #include "../tools/server/server-lookahead-budget.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <functional>
 #include <string>
@@ -131,17 +132,45 @@ int main(int argc, char ** argv) {
         base_la.lookahead.ngram_size = 4;
         base_la.lookahead.ngram_pool = 4;
 
-        for (int bad_case = 0; bad_case < 8; ++bad_case) {
+        // Verify server_prepare_lookahead_params populates measure/load capacities up front
+        {
+            auto p = base_la;
+            p.n_parallel = -1;
+            p.kv_unified = false;
+            p.kv_unified_explicit = false;
+            p.n_seq_capacity = 0;
+            p.n_outputs_max = 0;
+            p.n_outputs_max_per_seq = 1;
+            if (!server_prepare_lookahead_params(p) ||
+                    p.n_parallel != 1 || !p.kv_unified ||
+                    p.n_seq_capacity != 9 || p.n_outputs_max != 17 || p.n_outputs_max_per_seq != 4) {
+                fprintf(stderr, "server_prepare_lookahead_params returned unexpected capacities (seq=%d, out=%d, per_seq=%d)\n",
+                        p.n_seq_capacity, p.n_outputs_max, p.n_outputs_max_per_seq);
+                return 1;
+            }
+        }
+
+        for (int bad_case = 0; bad_case < 11; ++bad_case) {
             auto p = base_la;
             switch (bad_case) {
-                case 0: p.n_parallel = 2; break;
-                case 1: p.kv_unified_explicit = true; p.kv_unified = false; break;
-                case 2: p.ctx_shift = true; break;
-                case 3: p.sampling.backend_sampling = true; break;
-                case 4: p.embedding = true; break;
-                case 5: p.pooling_type = LLAMA_POOLING_TYPE_RANK; break;
-                case 6: p.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE}; break;
-                case 7: p.n_batch = 16; p.n_ubatch = 16; break; // < (4 + 4) * (4 - 1) = 24
+                case 0:  p.n_parallel = 2; break;
+                case 1:  p.kv_unified_explicit = true; p.kv_unified = false; break;
+                case 2:  p.ctx_shift = true; break;
+                case 3:  p.sampling.backend_sampling = true; break;
+                case 4:  p.embedding = true; break;
+                case 5:  p.pooling_type = LLAMA_POOLING_TYPE_RANK; break;
+                case 6:  p.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE}; break;
+                case 7:  p.n_batch = 16; p.n_ubatch = 16; break; // < (4 + 4) * (4 - 1) = 24
+                case 8:  p.n_cache_reuse = 64; break;
+                case 9:  p.lora_adapters.push_back({"adapter.gguf", 1.0f, "", "", nullptr}); break;
+                case 10: // Exceeds 256 MiB estimated_payload_bytes on Qwen3 vocab (~151,936 tokens)
+                    p.lookahead.window = 128;
+                    p.lookahead.ngram_size = 32;
+                    p.lookahead.ngram_pool = 128;
+                    p.n_ctx = 16384;
+                    p.n_batch = 8192;
+                    p.n_ubatch = 8192;
+                    break;
             }
             server_context server;
             if (server.load_model(p)) {
@@ -218,12 +247,15 @@ int main(int argc, char ** argv) {
         p.n_batch = 128;
         p.n_ubatch = 128;
         p.n_parallel = -1; // verify auto-default to 1
+        p.sleep_idle_seconds = 1; // verify quarantine survives idle sleep + wake
         p.lookahead.mode = COMMON_LOOKAHEAD_MODE_REFERENCE;
         p.lookahead.window = 4;
         p.lookahead.ngram_size = 4;
         p.lookahead.ngram_pool = 4;
 
         server_context server;
+        // Register routes before load_model so sleep callbacks snapshot cached props/models cleanly
+        server_routes routes(p, server);
         if (!server.load_model(p)) {
             fprintf(stderr, "lookahead server load failed\n");
             return 1;
@@ -236,7 +268,6 @@ int main(int argc, char ** argv) {
         abort_control abort_ctl;
         llama_set_abort_callback(server.get_llama_context(), lookahead_abort_cb, &abort_ctl);
 
-        server_routes routes(p, server);
         routes.update_meta(server);
         std::thread loop_thread([&]() { server.start_loop(); });
 
@@ -253,8 +284,10 @@ int main(int argc, char ** argv) {
         }.dump(), never_stop);
         auto res1 = routes.post_completions(req1);
 
+        // Also pass per-request n_cache_reuse to verify it is ignored cleanly without KV shift corruption
         auto req2 = make_req("/completion", json{
-            {"prompt", prompt_2}, {"n_predict", 12}, {"temperature", 0.0}, {"top_k", 1}, {"seed", 7}
+            {"prompt", prompt_2}, {"n_predict", 12}, {"temperature", 0.0}, {"top_k", 1}, {"seed", 7},
+            {"n_cache_reuse", 4}
         }.dump(), never_stop);
         auto res2 = routes.post_completions(req2);
 
@@ -345,6 +378,58 @@ int main(int argc, char ** argv) {
             loop_thread.join();
             fprintf(stderr, "expected HTTP 500 on request after quarantine (got %d)\n",
                     post_quarantine_res ? post_quarantine_res->status : -1);
+            return 1;
+        }
+
+        // Release completed response generators so queue_tasks inflight count drops to 0 for idle sleep
+        res1.reset();
+        res2.reset();
+        warmup_res.reset();
+        abort_res.reset();
+        post_quarantine_res.reset();
+
+        // Wait for idle sleep, verify /health stays 500 while sleeping, then wake and verify quarantine persists
+        bool entered_sleep = false;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            auto props_res = routes.get_props(make_req("/props", "", never_stop));
+            if (props_res && props_res->status == 200 &&
+                    json::parse(props_res->data).value("is_sleeping", false)) {
+                entered_sleep = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!entered_sleep) {
+            server.terminate();
+            loop_thread.join();
+            fprintf(stderr, "server did not enter idle sleep within timeout\n");
+            return 1;
+        }
+
+        auto health_sleeping = routes.get_health(make_req("/health", "", never_stop));
+        if (!health_sleeping || health_sleeping->status != 500) {
+            server.terminate();
+            loop_thread.join();
+            fprintf(stderr, "expected HTTP 500 from /health during sleep after quarantine (got %d)\n",
+                    health_sleeping ? health_sleeping->status : -1);
+            return 1;
+        }
+
+        auto wake_req = make_req("/completion", json{
+            {"prompt", prompt_2}, {"n_predict", 4}, {"temperature", 0.0}, {"top_k", 1}
+        }.dump(), never_stop);
+        auto wake_res = routes.post_completions(wake_req);
+        auto props_awake = routes.get_props(make_req("/props", "", never_stop));
+        auto health_awake = routes.get_health(make_req("/health", "", never_stop));
+        if (!wake_res || wake_res->status != 500 || !server.is_quarantined() ||
+                !props_awake || json::parse(props_awake->data).value("is_sleeping", true) ||
+                !health_awake || health_awake->status != 500) {
+            server.terminate();
+            loop_thread.join();
+            fprintf(stderr, "quarantine did not persist across sleep/wake cycle (wake_status=%d, quarantined=%d, health=%d)\n",
+                    wake_res ? wake_res->status : -1,
+                    (int) server.is_quarantined(),
+                    health_awake ? health_awake->status : -1);
             return 1;
         }
 

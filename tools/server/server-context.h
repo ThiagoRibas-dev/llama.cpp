@@ -63,6 +63,9 @@ struct server_context_meta {
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
 
+// normalize and validate lookahead decoding parameters (slots, unified KV, sequence/output capacity, incompatibilities)
+bool server_prepare_lookahead_params(common_params & params);
+
 struct server_context {
     std::unique_ptr<server_context_impl> impl;
 

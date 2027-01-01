@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from typing import Any
 
 
 def alloc_port() -> int:
@@ -79,7 +80,7 @@ class ServerProc:
         finally:
             conn.close()
 
-    def post_json(self, path: str, payload: dict, timeout: float = 90.0) -> tuple[int, dict]:
+    def post_json(self, path: str, payload: dict[str, Any], timeout: float = 90.0) -> tuple[int, dict[str, Any]]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             body = json.dumps(payload).encode("utf-8")
@@ -90,9 +91,15 @@ class ServerProc:
         finally:
             conn.close()
 
-    def post_sse(self, path: str, payload: dict, cancel_after_chunks: int | None = None, timeout: float = 90.0) -> list[dict]:
+    def post_sse(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        cancel_after_chunks: int | None = None,
+        timeout: float = 90.0,
+    ) -> list[dict[str, Any]]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
-        events: list[dict] = []
+        events: list[dict[str, Any]] = []
         try:
             body = json.dumps(payload).encode("utf-8")
             conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
@@ -101,7 +108,7 @@ class ServerProc:
                 raw = resp.read().decode("utf-8", errors="replace")
                 raise RuntimeError(f"SSE request failed with {resp.status}: {raw}")
             while True:
-                line_b = resp.fp.readline()
+                line_b = resp.readline()
                 if not line_b:
                     break
                 line = line_b.decode("utf-8", errors="replace").strip()
@@ -155,6 +162,7 @@ def main() -> int:
         (["--lookahead-mode", "reference", "--parallel", "2"], "parallel != 1"),
         (["--lookahead-mode", "reference", "--no-kv-unified"], "no-kv-unified"),
         (["--lookahead-mode", "reference", "--context-shift"], "context-shift"),
+        (["--lookahead-mode", "reference", "--cache-reuse", "64"], "cache-reuse"),
         (["--lookahead-mode", "reference", "--backend-sampling"], "backend-sampling"),
         (["--lookahead-mode", "reference", "--embedding"], "embedding"),
         (["--lookahead-mode", "reference", "--reranking"], "reranking"),
