@@ -43,6 +43,10 @@ LLAMA_API bool llama_arch_supports_sm_tensor(llm_arch arch);
 
 LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 
+LLAMA_API bool llama_arch_is_recurrent(llm_arch arch);
+
+LLAMA_API bool llama_arch_is_hybrid(llm_arch arch);
+
 // TODO: remove this soon when mtmd moves into libllama
 // copy n_tokens rows from a contiguous F32 tensor [n_embd, n_rows], starting at offset
 // src must be ready to read and can be freed on return. Set positions separately

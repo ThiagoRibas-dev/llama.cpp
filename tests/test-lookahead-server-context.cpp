@@ -1,6 +1,7 @@
 // Model-backed server context, route, parity, startup-validation, and quarantine tests for lookahead decoding.
 #include "arg.h"
 #include "common.h"
+#include "gguf.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-cparams.h"
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <thread>
@@ -198,6 +200,56 @@ int main(int argc, char ** argv) {
             if (server.load_model(p)) {
                 fprintf(stderr, "expected lookahead startup rejection for SWA model without --swa-full\n");
                 return 1;
+            }
+        }
+
+        // Recurrent, hybrid (both non-SWA and ISWA), and encoder-decoder GGUFs must fail closed
+        // BEFORE inflating n_seq_capacity (avoiding 31x recurrent RS buffer allocation), whether
+        // or not --swa-full is set.
+        {
+            const auto tmp_dir = std::filesystem::temp_directory_path();
+            struct header_case {
+                const char * name;
+                const char * arch;
+                bool         enc_dec;
+            };
+            const header_case cases[] = {
+                {"la-hyb-qwen35.gguf",  "qwen35",        false},
+                {"la-hyb-granite.gguf", "granitehybrid", false},
+                {"la-hyb-lfm3.gguf",    "lfm3",          false},
+                {"la-rec-mamba2.gguf",  "mamba2",        false},
+                {"la-encdec-t5.gguf",   "t5",            true },
+            };
+            for (const auto & hc : cases) {
+                const auto path = (tmp_dir / hc.name).string();
+                std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(gguf_init_empty(), gguf_free);
+                gguf_set_val_str(gctx.get(), "general.architecture", hc.arch);
+                if (hc.enc_dec) {
+                    gguf_set_val_u32(gctx.get(), (std::string(hc.arch) + ".decoder_start_token_id").c_str(), 0);
+                }
+                if (!gguf_write_to_file(gctx.get(), path.c_str(), true)) {
+                    fprintf(stderr, "failed to write minimal GGUF header '%s'\n", path.c_str());
+                    return 1;
+                }
+                for (bool swa_full : {false, true}) {
+                    auto p = base_la;
+                    p.model.path = path;
+                    p.swa_full = swa_full;
+                    p.n_seq_capacity = 0;
+                    if (server_prepare_lookahead_params(p) || p.n_seq_capacity != 0) {
+                        std::filesystem::remove(path);
+                        fprintf(stderr, "expected pre-load lookahead rejection for arch='%s' (swa_full=%d, seq_cap=%d)\n",
+                                hc.arch, swa_full, p.n_seq_capacity);
+                        return 1;
+                    }
+                    server_context server;
+                    if (server.load_model(p)) {
+                        std::filesystem::remove(path);
+                        fprintf(stderr, "expected load_model rejection for arch='%s' (swa_full=%d)\n", hc.arch, swa_full);
+                        return 1;
+                    }
+                }
+                std::filesystem::remove(path);
             }
         }
     }

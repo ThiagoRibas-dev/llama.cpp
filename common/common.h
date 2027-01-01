@@ -1080,6 +1080,8 @@ struct common_gguf_info {
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
+    bool                 is_recurrent  = false;                        // pure recurrent architecture (e.g. Mamba, RWKV)
+    bool                 is_hybrid     = false;                        // hybrid attention + recurrent/conv architecture
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);

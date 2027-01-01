@@ -1792,3 +1792,11 @@ bool llama_arch_supports_sm_tensor(llm_arch arch) {
 bool llama_arch_supports_mixed_batch(llm_arch arch) {
     return llm_arch_supports_mixed_batch(arch);
 }
+
+bool llama_arch_is_recurrent(llm_arch arch) {
+    return llm_arch_is_recurrent(arch);
+}
+
+bool llama_arch_is_hybrid(llm_arch arch) {
+    return llm_arch_is_hybrid(arch);
+}

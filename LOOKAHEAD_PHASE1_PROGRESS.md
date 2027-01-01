@@ -457,26 +457,64 @@ Compact SWA (`swa_full = false`) remains **gated closed** in Phase 1 and is sche
 3. **Split `kv_base` / `kv_swa` lease-floor bounds (`tools/server/server-lookahead-sequences.h:42, 74, 96`):** Check `kv_base->seq_pos_min(owner) == owner_base_min_` separately from `kv_swa->seq_pos_min(owner)` (`owner_swa_min_ <= kv_swa_min <= round_start - n_swa + 1` for `STANDARD` or `(round_start / n_swa) * n_swa` for `CHUNKED`). (Without this, `apply_ubatch`'s masked-cell purge advances `seq_pos_min(owner)` and triggers false prefix-loss quarantine.)
 4. **Single-ubatch atomicity lock + compact-SWA `do_checkpoint` / LCP slot-reuse integration (`tools/server/server-context.cpp:1507, 5128`):** Enforce `n_ubatch >= round_rows` as a hard invariant for compact SWA (or pair multi-ubatch execution with `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` `O(n_swa)` checkpoints), and verify end-to-end compatibility with `llama-server` compact-SWA prompt checkpoints (`do_checkpoint`, `n_swa > 0`) and LCP prefix reuse across sequential requests.
 
-### Remaining Phase 1 tracks: hybrid/recurrent (`WP5.B`) and GPU benchmarks (`WP6`)
+## `WP5.B` — Hybrid / Recurrent Memory Feasibility, Pre-Load Fail-Closed Hardening & Empirical Parity Study
 
-- **Co-equal `WP5.B` — Hybrid / recurrent checkpoint feasibility (`llama_memory_hybrid` / `llama_memory_hybrid_iswa`):** Investigate checkpoint-and-replay, serial per-history oracle parity, and independently batched recurrent sequences per `LOOKAHEAD_SERVER_DESIGN.md` §6.3; gate `llama_memory_hybrid_iswa` behind both `WP5.A` (`--swa-full`) and `WP5.B`.
-- **`WP6` — Accelerator validation & §8 benchmark matrix:** Run the CUDA/Vulkan/Metal CTest suite and multi-workload throughput/latency/memory comparison across pure non-SWA, Tier 1 SWA/ISWA (`--swa-full`), hybrid (as enabled), and baseline arms without presuming speedup.
+### Production pre-load & startup fail-closed hardening
+
+- **Architecture predicates exported (`src/llama-ext.h`, `src/llama-arch.cpp`):** Exported `llama_arch_is_recurrent(const char * arch_name)` and `llama_arch_is_hybrid(const char * arch_name)` alongside `common_gguf_info.{is_recurrent, is_hybrid}` (`common/common.h`, `common/common.cpp`).
+- **Zero-allocation GGUF preflight rejection (`tools/server/server-models.h`, `tools/server/server-models.cpp`, `tools/server/server-context.cpp`):** Router preset validation (`server_models::validate_lookahead_preset`) and standalone `server_prepare_lookahead_params` now inspect the GGUF `general.architecture` header and reject recurrent and hybrid models **before** loading model weights or inflating `params_base.n_seq_capacity = 1 + W + G` (`31` sequences), preventing a `645 MiB` (`9.59×`) recurrent-state allocation spike on matrix-state hybrids like `Qwen3.5-0.8B` (or multi-GiB spikes on `27B`–`35B` hybrids) prior to failure. `server_context::load_model` retains defense-in-depth post-load checks (`llama_model_is_recurrent`, `llama_model_is_hybrid`, `llama_model_has_encoder`).
+- **Dedicated `WP5.B` test suite (`tests/test-lookahead-hybrid.cpp`, `tests/test-lookahead-server-context.cpp`, `tests/CMakeLists.txt`):**
+  - `test-lookahead-server-context` verifies GGUF-header pre-load rejection (`n_seq_capacity == 0` untouched) and `server.load_model` fail-closed rejection across synthetic GGUF headers for `qwen35`, `granitehybrid`, `lfm3`, `mamba2`, and `t5` under `swa_full = {false, true}`.
+  - `test-lookahead-hybrid` (wired into CTest via `test-generate-lookahead-hybrid-models` across `qwen35`, `granitehybrid`, `lfm2`, `mamba2`, `lfm3` compact, and `lfm3 --swa-full`, plus optional `-DLLAMA_LOOKAHEAD_HYBRID_TEST_MODEL=...`) executes four suites against a fresh serial single-token oracle:
+    1. Fail-closed `llama_lookahead_context_supported`, `llama_get_lookahead_kv_cells`, and `server_lookahead_preflight` (`kv_unknown`).
+    2. Linear-speculation `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` checkpoint size scaling (`O(1)` in `n_ctx` on non-SWA `llama_memory_hybrid`, `< full` state on `llama_memory_hybrid_iswa`) and partial-acceptance restore + replay parity.
+    3. Coupled Mode 1 (`W=3, J=4, G=2` and `--measure` `W=15, J=5, G=15`) execution: proves pure `llama_memory_recurrent` deterministically rejects coupled batches (`n_seq_id > 1`) while `llama_memory_hybrid` / `llama_memory_hybrid_iswa` preserve exact row-for-row causal parity via `split_equal` at the cost of shattering into `W + J - 2` (`+1` when `G == 0`) sequential forward passes (`6` ubatches at `3/4/2`; `18` ubatches at `15/5/15`).
+    4. Uncoupled equal-length `K × J` (`4 × 4 = 16` rows) independent chains on temporary sequences `1..K` with owner `seq 0` pinned at `round_start - 1`: proves **1 single ubatch** across all three memory classes (`hybrid`, `hybrid_iswa`, `recurrent`), zero sibling-perturbation leakage, zero-checkpoint abort, direct `rs_rollback` (`rs_replay` and lazy `rs_idx`), and post-wrap (`pos = 260 > size_swa = 256`) compact `hybrid_iswa` multi-ubatch corruption versus `PARTIAL_ONLY` checkpoint recovery.
+
+### Empirical measurements across synthetic F32 and real trained Q4_0 fixtures (2 CPU threads)
+
+| Fixture / Arch | Memory Class | `PARTIAL_ONLY` vs Full Ckpt | Save / Load (`us`) | Coupled `3/4/2` / `15/5/15` Ubatches | Indep `4×4` Ubatches | `1`-Tok / Indep `4×4` / Coupled `15/5/15` (`ms`) | `n_ctx=4096` Mem: `seq=1` / `seq=5` / `seq=31` | Max Diff (Coupled / Indep / Perturb) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Real `LFM2-350M-Q4_0`** (`lfm2`, short-conv) | `hybrid` (`rs_idx`) | `80.3 KiB` (`O(1)`) vs `320.7 KiB` | `5.9` / `114.1` | `6` / **`18`** | **`1`** | `40.8` / **`119.5` (`2.9×`)** / `874.6` (`21.4×`) | `48.1` / **`48.4`** / `50.4 MiB` | `0.0` / `3.10e-6` / `0.0` |
+| **Real `Qwen3.5-0.8B-Q4_0`** (`qwen35`, Gated DeltaNet) | `hybrid` (`rs_replay`) | `19.27 MiB` (`O(1)`) vs `19.50 MiB` | `2518` / `2617` | `6` / **`18`** | **`1`** | `102.7` / **`337.3` (`3.3×`)** / `2611.1` (`25.4×`) | `67.3` / **`144.3`** / **`645.2 MiB` (`9.6×`)** | `0.0` / `0.270`* / `0.0` (GEMM) |
+| Synth `qwen35` (F32) | `hybrid` (`rs_replay`) | `137.1 KiB` (`O(1)`) vs `157.6 KiB` | `14.2` / `76.5` | `6` / `18` | `1` | `4.08` / `5.71` (`1.4×`) / `77.6` (`19.0×`) | `4.13` / `4.67` / `8.15 MiB` | `1.27e-7` / `1.49e-7` / `5.96e-8` |
+| Synth `granitehybrid` (F32) | `hybrid` (`n_rs=0`) | `268.1 KiB` (`O(1)`) vs `288.3 KiB` | `18.2` / `75.0` | `5` / `18` | `1` | `3.11` / `4.37` (`1.4×`) / `75.5` (`24.3×`) | `4.26` / `5.31` / `12.11 MiB` | `2.24e-7` / `2.54e-6` / `9.69e-8` |
+| Synth `lfm2` (F32, SWA=32) | `hybrid_iswa` (`swa=0`) | `34.5 KiB` vs `35.0 KiB` | `6.7` / `89.9` | `6` / `18` | `1` | `2.40` / `3.06` (`1.3×`) / `55.5` (`23.1×`) | `0.50` / `0.51` / `1.31 MiB` | `5.66e-7` / `0.0` / `8.94e-8` |
+| Synth `lfm3` (F32, SWA=32) | `hybrid_iswa` (`swa=0`) | `34.5 KiB` vs `81.1 KiB` | `6.7` / `97.8` | `6` / `18` | `1` | `4.54` / `5.81` (`1.3×`) / `100.6` (`22.2×`) | `4.50` / `4.51` / `5.31 MiB` | `1.06e-6` / `0.0` / `2.38e-7` |
+| Synth `lfm3 --swa-full` (F32) | `hybrid_iswa` (`swa=1`) | `48.6 KiB` vs `95.2 KiB` | `8.4` / `98.2` | `6` / `18` | `1` | `4.87` / `5.51` (`1.1×`) / `99.4` (`20.4×`) | `8.00` / `8.01` / `8.06 MiB` | `1.06e-6` / `1.16e-6` / `6.33e-8` |
+| Synth `mamba2` (F32) | `recurrent` (`n_rs=0`) | `536.1 KiB` (`== full`) | `48.4` / `127.4` | **rejected** (`0`) | **`1`** | n/a / `4.61` / n/a | `0.52` / `2.62` / `16.23 MiB` | n/a / `1.23e-7` / `1.04e-7` |
+
+*\*On `Qwen3.5-0.8B-Q4_0`, `0.270` is pure `Q4_0 × Q8_0` 16-column GEMM vs 1-column GEMV rounding across 24 layers (`cosine_sim > 0.9995`), whereas 16-row `chains_a` vs 16-row `chains_b` sibling perturbation passed strict greedy + `0.05 + 0.005|x|` tolerance, and F32 `qwen35-dense` matched serial to `1.49e-7`.*
+
+- **Live `llama-server` verification on real `LFM2-350M-Q4_0.gguf` and `Qwen3.5-0.8B-Q4_0.gguf`:**
+  - `--lookahead-mode reference` failed closed at GGUF preflight in `36 ms` (`LFM2-350M`) and `157 ms` (`Qwen3.5-0.8B`) with `lookahead reference mode is unsupported on recurrent and hybrid attention/recurrent models` before loading weights or inflating `n_seq_capacity`.
+  - `--lookahead-mode off` booted cleanly and served coherent `HTTP 200` `/v1/completions` responses on both real hybrid models.
+- **Key `WP5.B` discoveries for posterior `WP-Hybrid-Chains`:**
+  1. **Coupled Mode 1 is permanently non-viable on hybrids/recurrents:** `18` sequential ubatches (`21.4×–25.4×` 1-token latency) cannot break even even at 100% `J = 5` acceptance, and `n_seq_max = 31` inflates matrix-valued recurrent states (`Qwen3.5`, `Mamba-2`, `Granite-Hybrid`) by up to `9.59×`.
+  2. **Owner-pinned `K × J` uncoupled chains eliminate per-round checkpoint copies:** Running `K` equal-length chains on temporary sequences `1..K` while keeping `seq 0` untouched at `round_start - 1` executes in **1 single ubatch** across `hybrid`, `hybrid_iswa`, and `recurrent`, bounds memory to `1 + K` sequences, and achieves **zero-checkpoint (`0.00 ms`) abort and full-accept commit**, avoiding `5.14 ms` (`~40 MiB` memcpy) per round on `Qwen3.5-0.8B`.
+  3. **Sequence-keyed `rs_idx` lazy rollback invariant (`src/llama-memory-recurrent.cpp:256, 324`):** When `rs_replay == false` (`LFM2`, `LFM3`, `Nemotron-H`), `llama_memory_recurrent::seq_rm(s, p0, -1)` stores the rollback offset in `rs_idx[s]` (keyed by `seq_id`), whereas `llama_memory_recurrent::seq_cp(src, dst)` copies cell state (`tail`, `rs_pend`) without copying `rs_idx[src]`. Posterior `WP-Hybrid-Chains` must either materialize `rs_idx[selected]` on `selected` before `seq_cp(selected, 0)` or extend `seq_cp` to copy `rs_idx`.
+
+### Remaining Phase 1 track: GPU benchmarks (`WP6`)
+
+- **`WP6` — Accelerator validation & §8 benchmark matrix:** Run the CUDA/Vulkan/Metal CTest suite and multi-workload throughput/latency/memory comparison across pure non-SWA, Tier 1 SWA/ISWA (`--swa-full`), and baseline arms without presuming speedup.
 
 ### Reproducible CPU & GPU validation / benchmark commands
 
-**CPU CTest validation (pure non-SWA + Tier 1 SWA):**
+**CPU CTest validation (pure non-SWA + Tier 1 SWA + `WP5.B` hybrid/recurrent):**
 
 ```sh
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
   -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON \
   -DLLAMA_LOOKAHEAD_TEST_MODEL=/path/to/Qwen3-0.6B-Q4_0.gguf \
-  -DLLAMA_LOOKAHEAD_SWA_TEST_MODEL=/path/to/gemma-3-270m-it-Q4_0.gguf
+  -DLLAMA_LOOKAHEAD_SWA_TEST_MODEL=/path/to/gemma-3-270m-it-Q4_0.gguf \
+  -DLLAMA_LOOKAHEAD_HYBRID_TEST_MODEL=/path/to/LFM2-350M-Q4_0.gguf
 cmake --build build --target \
-  llama-server test-kv-cache test-server-component test-arg-parser test-lookahead-commit \
-  test-lookahead-server-context test-lookahead-serial test-lookahead-rounds test-lookahead-sampling -j 2
+  llama-server test-llama-archs test-kv-cache test-server-component test-arg-parser \
+  test-lookahead-commit test-lookahead-hybrid test-lookahead-server-context \
+  test-lookahead-serial test-lookahead-rounds test-lookahead-sampling -j 2
 ctest --test-dir build -j 1 --output-on-failure \
-  -R "^(test-kv-cache$|test-lookahead-commit$|lookahead-model-|lookahead-swa-model-)"
+  -R "^(test-kv-cache$|test-lookahead-commit$|test-generate-lookahead-hybrid-models$|test-lookahead-hybrid-|lookahead-model-|lookahead-swa-model-|lookahead-hybrid-model-)"
 ```
 
 **GPU validation & throughput benchmark (CUDA / Vulkan / Metal host; not executed in this CPU-only sandbox):**

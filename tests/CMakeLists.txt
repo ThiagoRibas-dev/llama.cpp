@@ -475,9 +475,34 @@ endif()
 # Pure lookahead commit state-machine tests; no model or server needed.
 llama_build_and_test(test-lookahead-commit.cpp LABEL behavior LINK llama)
 
+# WP5.B hybrid & recurrent memory feasibility, checkpoint-replay, independent-chain, and serial-oracle suite.
+llama_build(test-lookahead-hybrid.cpp LINK llama-common)
+if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    set(LOOKAHEAD_HYBRID_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-lookahead-hybrid")
+    file(MAKE_DIRECTORY "${LOOKAHEAD_HYBRID_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-lookahead-hybrid-models LABEL "behavior backend"
+        ARGS -a "^(qwen35|granitehybrid|lfm2|lfm3|mamba2)$" -s 1 -o "${LOOKAHEAD_HYBRID_MODEL_DIR}")
+    set_tests_properties(test-generate-lookahead-hybrid-models PROPERTIES FIXTURES_SETUP lookahead-hybrid-models)
+
+    foreach(HYB_ARCH qwen35 granitehybrid lfm2 mamba2)
+        llama_test(test-lookahead-hybrid NAME "test-lookahead-hybrid-${HYB_ARCH}" LABEL "behavior backend"
+            ARGS -m "${LOOKAHEAD_HYBRID_MODEL_DIR}/${HYB_ARCH}-dense.gguf" -t 2)
+        set_tests_properties("test-lookahead-hybrid-${HYB_ARCH}" PROPERTIES FIXTURES_REQUIRED lookahead-hybrid-models)
+    endforeach()
+
+    llama_test(test-lookahead-hybrid NAME test-lookahead-hybrid-lfm3-compact LABEL "behavior backend"
+        ARGS -m "${LOOKAHEAD_HYBRID_MODEL_DIR}/lfm3-dense.gguf" -t 2)
+    set_tests_properties(test-lookahead-hybrid-lfm3-compact PROPERTIES FIXTURES_REQUIRED lookahead-hybrid-models)
+
+    llama_test(test-lookahead-hybrid NAME test-lookahead-hybrid-lfm3-swa-full LABEL "behavior backend"
+        ARGS -m "${LOOKAHEAD_HYBRID_MODEL_DIR}/lfm3-dense.gguf" --swa-full -t 2)
+    set_tests_properties(test-lookahead-hybrid-lfm3-swa-full PROPERTIES FIXTURES_REQUIRED lookahead-hybrid-models)
+endif()
+
 # No model is downloaded automatically.
 set(LLAMA_LOOKAHEAD_TEST_MODEL "" CACHE FILEPATH "Local GGUF for optional lookahead CTests")
 set(LLAMA_LOOKAHEAD_SWA_TEST_MODEL "" CACHE FILEPATH "Local SWA GGUF for optional SWA lookahead CTests")
+set(LLAMA_LOOKAHEAD_HYBRID_TEST_MODEL "" CACHE FILEPATH "Local hybrid/recurrent GGUF for optional WP5.B lookahead CTests")
 if (LLAMA_TESTS_HAVE_MTMD)
     llama_build(test-lookahead-serial.cpp LINK llama-common mtmd)
     llama_build(test-lookahead-rounds.cpp LINK llama-common mtmd)
@@ -574,6 +599,13 @@ if (LLAMA_TESTS_HAVE_MTMD)
             set_property(TEST lookahead-swa-model-server-http PROPERTY LABELS behavior)
         endif()
     endif()
-elseif (LLAMA_LOOKAHEAD_TEST_MODEL OR LLAMA_LOOKAHEAD_SWA_TEST_MODEL)
-    message(FATAL_ERROR "LLAMA_LOOKAHEAD_TEST_MODEL / LLAMA_LOOKAHEAD_SWA_TEST_MODEL requires a tools or standalone mtmd build")
+    if (LLAMA_LOOKAHEAD_HYBRID_TEST_MODEL)
+        if (NOT EXISTS "${LLAMA_LOOKAHEAD_HYBRID_TEST_MODEL}")
+            message(FATAL_ERROR "LLAMA_LOOKAHEAD_HYBRID_TEST_MODEL does not exist")
+        endif()
+        llama_test(test-lookahead-hybrid NAME lookahead-hybrid-model LABEL behavior
+            ARGS -m "${LLAMA_LOOKAHEAD_HYBRID_TEST_MODEL}" -c 512 -b 128 -ub 128 -t 2)
+    endif()
+elseif (LLAMA_LOOKAHEAD_TEST_MODEL OR LLAMA_LOOKAHEAD_SWA_TEST_MODEL OR LLAMA_LOOKAHEAD_HYBRID_TEST_MODEL)
+    message(FATAL_ERROR "LLAMA_LOOKAHEAD_TEST_MODEL / LLAMA_LOOKAHEAD_SWA_TEST_MODEL / LLAMA_LOOKAHEAD_HYBRID_TEST_MODEL requires a tools or standalone mtmd build")
 endif()

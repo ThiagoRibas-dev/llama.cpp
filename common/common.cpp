@@ -1271,6 +1271,10 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
+    const llm_arch arch_enum = llama_arch_from_string(arch);
+    info.is_recurrent = llama_arch_is_recurrent(arch_enum);
+    info.is_hybrid    = llama_arch_is_hybrid(arch_enum);
+
     return info;
 }
 

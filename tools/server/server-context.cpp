@@ -139,6 +139,17 @@ bool server_prepare_lookahead_params(common_params & params) {
         SRV_ERR("%s", "lookahead reference mode is incompatible with --backend-sampling\n");
         return false;
     }
+    if (!params.model.path.empty()) {
+        const common_gguf_info info = common_get_gguf_info(params.model.path);
+        if (info.is_recurrent || info.is_hybrid) {
+            SRV_ERR("%s", "lookahead reference mode is unsupported on recurrent and hybrid attention/recurrent models\n");
+            return false;
+        }
+        if (info.is_enc_dec) {
+            SRV_ERR("%s", "lookahead reference mode is unsupported on encoder-decoder models\n");
+            return false;
+        }
+    }
 
     const int32_t seq_needed             = 1 + w + g;
     const int32_t batch_needed           = (w + g) * (j - 1);
@@ -1542,8 +1553,11 @@ private:
         }
 
         if (params_base.lookahead.mode == COMMON_LOOKAHEAD_MODE_REFERENCE) {
-            if (llama_model_n_swa(model_tgt) > 0 && !params_base.swa_full &&
-                    !llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt)) {
+            if (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) {
+                SRV_ERR("%s", "lookahead reference mode is unsupported on recurrent and hybrid attention/recurrent models\n");
+                return false;
+            }
+            if (llama_model_n_swa(model_tgt) > 0 && !params_base.swa_full) {
                 SRV_ERR("%s", "lookahead reference mode on sliding-window attention (SWA) models requires --swa-full\n");
                 return false;
             }
